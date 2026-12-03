@@ -1,5 +1,9 @@
 # telegram-stories-stat
 
+[![Hermes Agent: Skill](https://img.shields.io/badge/Hermes%20Agent-Skill-purple)](https://github.com/NousResearch/hermes-agent)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![Tests](https://github.com/itpartypattaya/telegram-stories-stat/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/itpartypattaya/telegram-stories-stat/actions/workflows/tests.yml)
+
 [English](README.md) · **Русский** · [История изменений](CHANGELOG.ru.md)
 
 ![telegram-stories-stat](docs/cover.jpg)
