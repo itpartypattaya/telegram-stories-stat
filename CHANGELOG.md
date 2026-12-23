@@ -4,6 +4,54 @@
 
 All notable changes of the skill. Versions follow `plugin.json` and `SKILL.md`. Newest first.
 
+## Unreleased
+
+Findings of three independent reviews of 1.6.0.
+
+### Fixed
+
+- **"You wrote to them today" and "they wrote to you before" work.** Both checks saw only the last message of a
+  chat: an automatic message could land in the middle of a live conversation, and people with a long chat counted
+  as strangers for `scope: dialog`. The service now reads the chat back; no clear answer — no message.
+- **The segment is checked again right before a message.** Someone taken out of it after the view gets nothing.
+  Deleting a segment pauses its rules and cancels their queue; before, it switched the membership check off.
+- **`sync`, `backfill` and tables refuse a session of another account.** They used to rewrite the owner of the
+  database, and the rules of one account could go on from another.
+- **Nobody is crossed out of a rule by an edit, a pause, `stop` or a skipped check.** After the next confirmation
+  they are open again; people who got the message, or may have, never get a second one. Preview and activation
+  count the same way (`already_handled`). The activation is one transaction. A message rule cannot be activated
+  while everything is stopped.
+- **Blocking is read the right way round.** Telegram's flags in the viewer list mean that *you* blocked the viewer
+  or closed your stories to them; the service took them for the viewer's action and paused rules for no reason. Now a
+  rule pauses when Telegram refuses a message because the recipient blocked you.
+- **`never_message` and `only_when_named`** accept `t.me` links and still hold after a change of the username.
+  `doctor` and the preview name the entries that match nobody.
+- **A wrong type switches nothing on.** `"enabled": "false"` used to turn the autoresponder on. The `autoresponder`
+  section and rule specs are checked strictly; with an error, or an unknown time zone, no message goes out and
+  the setting is named. One broken rule no longer stops the others or the queue.
+- **A message that waited longer than `max_event_age_h`** (the server was off) is dropped, not sent days later.
+- **A reaction put after the activation wakes the rule** even when the story was viewed before it.
+  `audience: reacted` with a trigger other than `reaction` almost never worked and is refused.
+- **A person gets into a segment at once**, so a warm-up works for those who watch two stories in a row.
+- **The history import passes fresh events to active rules**; before, it swallowed them.
+- **The running service takes the whole `autoresponder` section from the file** without a restart, as promised.
+- **The installer tells the truth.** When Telethon, the service or the import fails, it prints what to do (ready
+  commands for a separate Python environment) and ends with "NOT finished" and exit code 1. Run again, it keeps
+  the Python of the service.
+- **`--uninstall --purge` deletes the dashboards** with the names of your viewers and names what it left.
+- A flood pause no longer holds notifications and segments, and `stop` no longer cancels them. A deleted rule cannot
+  come back. A deactivated account stops the service instead of restarting it forever. A message with an unknown
+  outcome counts for the limits and the 7-day cooldown.
+- CSV: a viewer's name that looks like a formula stays text in Excel. `export people --period` applies the period.
+
+### Changed
+
+- `install.py` and `doctor` show where the reports with viewers' names go, and warn about a group or a channel.
+- The preview shows ready texts with names (a contact's name comes from your address book) and, for notifications
+  and segments, only what really applies to them.
+- Documentation: what is read in private chats, how to update, Telethon 1.45+ everywhere, replies that come
+  while the service is off are lost.
+
 ## 1.6.0 — 2026-10-08
 
 ### Added

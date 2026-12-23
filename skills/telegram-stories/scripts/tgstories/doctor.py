@@ -43,7 +43,9 @@ def status_text(con, cfg) -> str:
                       (db.now() - 86400,)).fetchone()[0]
     kill = str(db.get_state(con, "kill_switch", "0")) == "1"
     breaker = int(db.get_state(con, "breaker_until", "0") or 0)
+    wrong = cfg.get("config_errors") or []
     lines = [f"autoresponder: {'ENABLED' if ar.get('enabled') else 'disabled'} in config"
+             + (" · BLOCKED until the config is fixed: " + "; ".join(wrong) if wrong else "")
              + (" · STOPPED (kill switch)" if kill else "")
              + (" · paused by Telegram flood limit" if breaker > db.now() else ""),
              "rules: " + (", ".join(f"{k} {v}" for k, v in sorted(rules.items())) or "none"),
@@ -57,6 +59,9 @@ def run(cfg: dict, online: bool = True) -> int:
     out.append(f"telegram-stories {__version__} · python {sys.version.split()[0]} ({sys.executable})")
     cpath = config.config_path()
     out.append(_line(cpath.exists() or None, "config", str(cpath) if cpath.exists() else f"{cpath} missing — defaults"))
+    for error in cfg.get("config_errors") or []:
+        out.append(_line(False, "config", f"{error}; no automatic message goes out until it is fixed"))
+        bad += 1
     try:
         con = db.connect(create=False)
         ver = con.execute("PRAGMA user_version").fetchone()[0]
@@ -106,7 +111,15 @@ def run(cfg: dict, online: bool = True) -> int:
         row = con.execute("SELECT p.peer_id, COUNT(s.story_id) FROM peers p LEFT JOIN stories s ON s.peer_id=p.peer_id "
                           "WHERE lower(p.username)=lower(?) GROUP BY p.peer_id", (ch.lstrip("@"),)).fetchone()
         out.append(_line(True if row else None, f"channel {ch}", f"{row[1]} stories" if row else "not imported yet"))
-    out.append(_line(True, "notifications", notify.mode(cfg)))
+    where, shared = notify.destination(cfg)
+    out.append(_line(None if shared else True, "reports and notifications", where + (
+        " — everybody there sees the names of your viewers; to keep them to yourself set notify.via: \"saved\" or "
+        "your own notify.chat_id" if shared else "")))
+    from .rules import unmatched_entries
+    unmatched = unmatched_entries(cfg, con)
+    if unmatched:
+        out.append(_line(None, "protection lists", "these entries match nobody the service knows: "
+                         + ", ".join(unmatched) + " — check the spelling; a numeric id is the surest"))
     rich = rich_messages_enabled()
     if rich is False:
         out.append(_line(None, "tables in Telegram", "Hermes rich_messages is off — tables arrive as bullet lists; "

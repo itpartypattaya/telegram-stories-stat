@@ -242,7 +242,7 @@ AUTO = {
             "never_message list", "no bots, deleted, blocked", "paid messages → skipped, never paid",
             "1 message per person per rule", "max 1 message per person in 7 days", "40/day contacts · 10/day strangers",
             "15/hour · quiet hours 22–09", "PEER_FLOOD → everything stops"],
-        pause="someone hid your stories after a message → rule pauses"),
+        pause="a recipient has blocked you → rule pauses"),
     "ru": dict(
         title="Автоответчик: жизнь правила и защита",
         sub="выключено по умолчанию · ничего не уйдёт, пока владелец не подтвердит ровно то, что показал превью",
@@ -256,7 +256,7 @@ AUTO = {
             "список never_message", "не боты, не удалённые, не блок", "платные сообщения → пропуск",
             "1 сообщение человеку на правило", "не чаще 1 сообщения за 7 дней", "40/день контакты · 10/день незнакомые",
             "15/час · тихие часы 22–09", "PEER_FLOOD → остановка всего"],
-        pause="человек скрыл ваши сторис после сообщения → правило на паузу"),
+        pause="получатель вас заблокировал → правило на паузу"),
 }
 
 

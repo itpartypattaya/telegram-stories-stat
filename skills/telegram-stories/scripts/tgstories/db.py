@@ -173,11 +173,19 @@ ALTER TABLE deliveries ADD COLUMN reply_kind TEXT;
 UPDATE deliveries SET reply_kind = 'after' WHERE replied_at IS NOT NULL;
 """
 
+SCHEMA_V5 = """
+-- the last read of the whole viewer list. list_synced also moves with a read that stopped at the first known
+-- viewer, and that one says nothing about the reactions of the viewers below
+ALTER TABLE stories ADD COLUMN full_synced INTEGER;
+UPDATE stories SET full_synced = list_synced;
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
     (3, SCHEMA_V3),
     (4, SCHEMA_V4),
+    (5, SCHEMA_V5),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

@@ -167,7 +167,76 @@ def _merge(base: dict, over: dict) -> dict:
     return out
 
 
+def _number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+
+
+def _id_list(v) -> bool:
+    return v is None or (isinstance(v, list) and all(isinstance(x, (str, int)) and not isinstance(x, bool) for x in v))
+
+
+def is_delay(v) -> bool:
+    return isinstance(v, list) and len(v) == 2 and all(_number(x) for x in v)
+
+
+def _is_quiet_hours(v) -> bool:
+    return not v or (isinstance(v, list) and len(v) == 2 and all(
+        isinstance(x, str) and re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", x) for x in v))
+
+
+def _is_caps(v) -> bool:
+    known = DEFAULTS["autoresponder"]["caps"]
+    return isinstance(v, dict) and all(k.startswith("_") or (k in known and _number(n)) for k, n in v.items())
+
+
+SCOPES = ("contacts", "dialog", "all")
+_A_NUMBER = (_number, "must be a number, 0 or more, without quotes")
+_ID_LIST = (_id_list, 'must be a list of @usernames and numeric ids, e.g. ["@ann", 12345]')
+AUTORESPONDER_CHECKS = {
+    "enabled": (lambda v: isinstance(v, bool), "must be true or false, without quotes"),
+    "default_scope": (lambda v: v in SCOPES, f"must be one of {', '.join(SCOPES)}"),
+    "caps": (_is_caps, "must hold only contacts, dialog, all and per_hour, each a number"),
+    "delay_s": (is_delay, "must be exactly two numbers, e.g. [120, 360]"),
+    "min_delay_s": _A_NUMBER,
+    "quiet_hours": (_is_quiet_hours, 'must be two times, e.g. ["22:00", "09:00"], or [] for none'),
+    "cooldown_days": _A_NUMBER,
+    "skip_if_owner_wrote_hours": _A_NUMBER,
+    "max_event_age_h": _A_NUMBER,
+    "never_message": _ID_LIST,
+    "only_when_named": _ID_LIST,
+}
+
+
+def _check(cfg: dict) -> list[str]:
+    """What keeps the autoresponder from sending, each with the path of the setting. A wrong value is replaced
+    by its default, so everything else (tables, collection, notifications) goes on working; while the list is
+    not empty, no direct message goes out (Sender.halted)."""
+    errors = []
+    if not isinstance(cfg["autoresponder"], dict):
+        errors.append("autoresponder: must be an object {…}")
+        cfg["autoresponder"] = {}
+    given, defaults = cfg["autoresponder"], copy.deepcopy(DEFAULTS["autoresponder"])
+    clean = cfg["autoresponder"] = defaults
+    for key, value in given.items():
+        if key.startswith("_"):
+            continue            # a comment
+        if key not in AUTORESPONDER_CHECKS:
+            errors.append(f"autoresponder.{key}: unknown setting (known: {', '.join(AUTORESPONDER_CHECKS)})")
+            continue
+        ok, must = AUTORESPONDER_CHECKS[key]
+        if ok(value):
+            clean[key] = value
+        else:
+            errors.append(f"autoresponder.{key}: {must} (now: {json.dumps(value, ensure_ascii=False)})")
+    name = str(cfg.get("timezone") or "").strip()
+    if name and _zone(name) is None:
+        errors.append(f"timezone: {name!r} is not known here, so quiet hours would be wrong — use an IANA name such "
+                      "as Europe/Berlin (or install the tzdata package if this system has no time zones)")
+    return errors
+
+
 def load_config(path: Path | None = None) -> dict:
+    """The config over the defaults, plus `config_errors`: the settings that stop the autoresponder (_check)."""
     path = path or config_path()
     user: dict = {}
     if path.exists():
@@ -177,21 +246,30 @@ def load_config(path: Path | None = None) -> dict:
         except json.JSONDecodeError as exc:
             raise SystemExit(f"config {path} is not valid JSON: {exc}") from exc
     user = {k: v for k, v in user.items() if not k.startswith("_")}
-    return _merge(DEFAULTS, user)
+    cfg = _merge(DEFAULTS, user)
+    cfg["config_errors"] = _check(cfg)
+    return cfg
+
+
+def _zone(name: str) -> tzinfo | None:
+    if name.upper() in ("UTC", "ETC/UTC", "Z"):
+        return timezone.utc
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:  # noqa: BLE001 — no tzdata (Windows without the tzdata package) or a bad name
+        return None
 
 
 def get_tz(cfg: dict) -> tzinfo:
     name = (cfg.get("timezone") or "").strip()
-    if name.upper() in ("UTC", "ETC/UTC", "Z"):
-        return timezone.utc
     if name:
-        try:
-            from zoneinfo import ZoneInfo
-            return ZoneInfo(name)
-        except Exception:  # noqa: BLE001 — no tzdata (Windows without the tzdata package) or a bad name
-            import logging
-            logging.getLogger("telegram-stories").warning(
-                "timezone %r is not available here — using the machine's local zone", name)
+        zone = _zone(name)
+        if zone is not None:
+            return zone
+        import logging
+        logging.getLogger("telegram-stories").warning(
+            "timezone %r is not available here — using the machine's local zone", name)
     from datetime import datetime
     local = datetime.now().astimezone().tzinfo
     return local or timezone.utc

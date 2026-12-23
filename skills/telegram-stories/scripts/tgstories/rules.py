@@ -17,16 +17,36 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import random
+import re
 from datetime import datetime, timedelta
 
 from . import config, db
 
-SCOPES = ("contacts", "dialog", "all")
+log = logging.getLogger("telegram-stories")
+
+SCOPES = config.SCOPES
 TRIGGERS = ("view", "reaction", "reply")
 STORY_MODES = ("ids", "next", "tag", "all")
 AUDIENCE_MODES = ("all", "users", "segment", "reacted", "new", "status")
 ACTIONS = ("dm", "notify", "segment")
+SPEC_KEYS = ("name", "stories", "audience", "scope", "trigger", "action", "limits", "delay_s", "valid_until",
+             "include_seen")
+# what each choice of stories.mode, audience.mode and action.type takes besides the choice itself
+PART_KEYS = {
+    "stories": {"ids": ("ids", "peer"), "next": ("peer",), "tag": ("tag", "peer"), "all": ("peer",)},
+    "audience": {"all": (), "users": ("users",), "segment": ("segment",), "reacted": ("reactions",), "new": (),
+                 "status": ("status",)},
+    "action": {"dm": ("text", "variants"), "notify": (), "segment": ("segment",)},
+}
+# Deliveries that are final for this person and rule. A cancelled or skipped one (stop, pause, a guard) is
+# cleared by the next activation; these never are: the message went out or may have.
+FINAL = "('sent','sending','failed')"
+# Direct messages that went out or may have: an unclear send counts for the limits and the cooldown too
+# (notify and segment deliveries are `sent` with a reason).
+REACHED = ("((status='sent' AND reason IS NULL) OR status='sending' OR (status='failed' AND "
+           "(reason LIKE 'uncertain%' OR reason LIKE 'interrupted%')))")
 
 TEMPLATE = {
     "name": "Thank everyone who views the next story",
@@ -41,55 +61,108 @@ TEMPLATE = {
 
 # ── spec ───────────────────────────────────────────────────────────────────
 
+def _part(spec: dict, name: str, default: dict, choices: tuple) -> dict:
+    """stories, audience or action of the spec. A key the rule would silently ignore is an error."""
+    part = default if spec.get(name) is None else spec[name]
+    pick = "type" if name == "action" else "mode"
+    if not isinstance(part, dict) or part.get(pick) not in choices:
+        raise SystemExit(f"{name}.{pick} must be one of {choices}")
+    known = PART_KEYS[name][part[pick]]
+    for key in part:
+        if key != pick and key not in known:
+            raise SystemExit(f"{name}.{key} is not used with {name}.{pick} = {part[pick]}"
+                             + (f" (it takes: {', '.join(known)})" if known else ""))
+    return dict(part)
+
+
+def _strings(value, path: str) -> list[str]:
+    if not isinstance(value, list) or not value or not all(isinstance(x, str) and x.strip() for x in value):
+        raise SystemExit(f'{path} must be a list of texts, e.g. ["…"]')
+    return value
+
+
+def plain_emoji(reaction: str) -> str:
+    """❤️ typed on a phone carries an invisible variation selector; Telegram reports the bare ❤."""
+    return str(reaction).replace("\ufe0f", "").strip()
+
+
 def normalize(spec: dict, cfg: dict) -> dict:
     if not isinstance(spec, dict):
         raise SystemExit("rule spec must be a JSON object")
+    for key in spec:
+        if key not in SPEC_KEYS:
+            raise SystemExit(f"unknown key {key!r} in the rule (known: {', '.join(SPEC_KEYS)})")
+    limits = {} if spec.get("limits") is None else spec["limits"]
+    if not isinstance(limits, dict):
+        raise SystemExit('limits must be an object, e.g. {"per_day": 20, "total": 100}')
     out = {
         "name": str(spec.get("name") or "rule").strip()[:80],
-        "stories": dict(spec.get("stories") or {"mode": "next"}),
-        "audience": dict(spec.get("audience") or {"mode": "all"}),
+        "stories": _part(spec, "stories", {"mode": "next"}, STORY_MODES),
+        "audience": _part(spec, "audience", {"mode": "all"}, AUDIENCE_MODES),
         "scope": spec.get("scope") or cfg.get("autoresponder", {}).get("default_scope", "contacts"),
         "trigger": spec.get("trigger") or "view",
-        "action": dict(spec.get("action") or {}),
-        "limits": dict(spec.get("limits") or {}),
+        "action": _part(spec, "action", {}, ACTIONS),
+        "limits": dict(limits),
     }
-    if spec.get("delay_s"):
-        out["delay_s"] = [int(x) for x in spec["delay_s"]][:2]
-    if spec.get("valid_until"):
-        out["valid_until"] = str(spec["valid_until"])
-    if out["stories"].get("mode") not in STORY_MODES:
-        raise SystemExit(f"stories.mode must be one of {STORY_MODES}")
-    if out["stories"]["mode"] == "ids":
-        out["stories"]["ids"] = sorted(int(x) for x in out["stories"].get("ids") or [])
-        if not out["stories"]["ids"]:
-            raise SystemExit("stories.ids is empty")
-    if out["stories"]["mode"] == "tag" and not out["stories"].get("tag"):
+    for key, value in limits.items():
+        if key not in ("per_day", "total"):
+            raise SystemExit(f"limits.{key} is unknown (known: per_day, total)")
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise SystemExit(f"limits.{key} must be a whole number above 0, without quotes (now: {value!r})")
+    if spec.get("delay_s") is not None:
+        if not config.is_delay(spec["delay_s"]):
+            raise SystemExit("delay_s must be exactly two numbers — the shortest and the longest delay in seconds, "
+                             "e.g. [60, 60]")
+        out["delay_s"] = [int(x) for x in spec["delay_s"]]
+    if spec.get("valid_until") is not None:
+        try:
+            out["valid_until"] = datetime.strptime(spec["valid_until"], "%Y-%m-%d").strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            raise SystemExit(f"valid_until must be a date like 2026-12-31 (now: {spec['valid_until']!r})") from None
+    st, au = out["stories"], out["audience"]
+    if st.get("peer", "me") not in ("me", "self", None):
+        raise SystemExit("stories.peer: rules work on your own stories only (channel viewers are never listed)")
+    if st["mode"] == "ids":
+        ids = st.get("ids")
+        if not isinstance(ids, list) or not ids or not all(str(x).isdigit() for x in ids):
+            raise SystemExit("stories.ids must be a list of story ids, e.g. [221, 222]")
+        st["ids"] = sorted(int(x) for x in ids)
+    if st["mode"] == "tag" and not (isinstance(st.get("tag"), str) and st["tag"].strip()):
         raise SystemExit("stories.tag is required for mode=tag")
-    if out["audience"].get("mode") not in AUDIENCE_MODES:
-        raise SystemExit(f"audience.mode must be one of {AUDIENCE_MODES}")
-    if out["audience"]["mode"] == "users":
-        out["audience"]["users"] = [str(u).strip() for u in out["audience"].get("users") or [] if str(u).strip()]
-        if not out["audience"]["users"]:
-            raise SystemExit("audience.users is empty")
-    if out["audience"]["mode"] == "segment" and not out["audience"].get("segment"):
+    if au["mode"] == "users":
+        users = au.get("users")
+        if not isinstance(users, list) or not users or not all(
+                str(u).strip() and isinstance(u, (str, int)) and not isinstance(u, bool) for u in users):
+            raise SystemExit('audience.users must be a list, e.g. ["@ann", 12345]')
+        au["users"] = [str(u).strip() for u in users]
+    if au["mode"] == "segment" and not (isinstance(au.get("segment"), str) and au["segment"]):
         raise SystemExit("audience.segment is required for mode=segment")
+    if au["mode"] == "reacted" and au.get("reactions"):
+        au["reactions"] = [plain_emoji(r) for r in _strings(au["reactions"], "audience.reactions")]
+    if au["mode"] == "status":
+        from .analytics import STATUS_ORDER
+        if any(s not in STATUS_ORDER for s in _strings(au.get("status"), "audience.status")):
+            raise SystemExit(f"audience.status: use {', '.join(STATUS_ORDER)}")
     if out["scope"] not in SCOPES:
         raise SystemExit(f"scope must be one of {SCOPES}")
     if out["trigger"] not in TRIGGERS:
         raise SystemExit(f"trigger must be one of {TRIGGERS}")
+    if au["mode"] == "reacted" and out["trigger"] != "reaction":
+        raise SystemExit('audience.mode = reacted needs "trigger": "reaction" — a view (or a reply) comes before the '
+                         "reaction, so this rule would miss almost everybody")
     a = out["action"]
-    if a.get("type") not in ACTIONS:
-        raise SystemExit(f"action.type must be one of {ACTIONS}")
     if a["type"] == "dm":
-        variants = [str(v) for v in (a.get("variants") or ([a["text"]] if a.get("text") else [])) if str(v).strip()]
-        if not variants:
+        if not a.get("variants") and not a.get("text"):
             raise SystemExit("action.text (or action.variants) is required for a dm rule")
+        variants = _strings(a.get("variants") or [a["text"]], "action.variants")
         if any(len(v) > 4000 for v in variants):
             raise SystemExit("a message is longer than 4000 characters")
         a["variants"] = variants
         a.pop("text", None)
-    if a["type"] == "segment" and not a.get("segment"):
+    if a["type"] == "segment" and not (isinstance(a.get("segment"), str) and a["segment"]):
         raise SystemExit("action.segment is required")
+    if not isinstance(spec.get("include_seen", False), bool):
+        raise SystemExit("include_seen must be true or false, without quotes")
     if spec.get("include_seen"):
         if out["stories"]["mode"] != "ids":
             raise SystemExit("include_seen needs stories.mode = ids: it writes to the people who already viewed the "
@@ -166,8 +239,8 @@ def _audience_matches(con, spec, user_id, event) -> bool:
         return user_id in segment_members(con, a["segment"])
     if mode == "reacted":
         r = event.get("reaction")
-        wanted = a.get("reactions") or []
-        return bool(r) and (not wanted or r in wanted)
+        wanted = {plain_emoji(x) for x in a.get("reactions") or []}
+        return bool(r) and (not wanted or plain_emoji(r) in wanted)
     if mode == "new":
         first = con.execute("SELECT MIN(first_viewed_at) FROM views WHERE user_id=? AND peer_id=?",
                             (user_id, event["peer_id"])).fetchone()[0]
@@ -182,9 +255,15 @@ def _audience_matches(con, spec, user_id, event) -> bool:
     return False
 
 
+def nick_of(ref) -> str:
+    """@Name, name or a t.me/Name link → name."""
+    ref = re.sub(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/", "", str(ref).strip(), flags=re.IGNORECASE)
+    return re.split(r"[/?#]", ref)[0].lstrip("@").lower()
+
+
 def user_by_username(con, ref: str) -> int | None:
     """@name → user id, matching the main username and every active collectible username."""
-    name = str(ref).strip().lstrip("@").lower()
+    name = nick_of(ref)
     if not name:
         return None
     row = con.execute("SELECT user_id FROM people WHERE lower(username)=?", (name,)).fetchone()
@@ -205,21 +284,31 @@ def named(con, spec: dict, user_id: int) -> bool:
     return a.get("mode") == "users" and user_id in _resolve_users(con, a.get("users") or [], strict=False)
 
 
+def _protected(con, ref) -> set:
+    """One entry of never_message / only_when_named → ids. A username also stands for whoever had it before:
+    a person who changed it stays protected (and so does the next holder of the name)."""
+    ref = str(ref).strip()
+    if ref.lstrip("-").isdigit():
+        return {int(ref)}
+    out = {r[0] for r in con.execute("SELECT user_id FROM people_history WHERE field='username' AND lower(old)=?",
+                                     (nick_of(ref),))}
+    uid = user_by_username(con, ref)
+    return out if uid is None else out | {uid}
+
+
 def _never(cfg, con, key: str = "never_message") -> set:
     """never_message / only_when_named → ids. An @name nobody in the database has yet resolves later, when
     that person shows up — precheck runs it again for every message, so the list is never skipped once they
     are known."""
     refs = cfg.get("autoresponder", {}).get(key) or []
-    out = set()
-    for r in refs:
-        r = str(r).strip()
-        if r.lstrip("-").isdigit():
-            out.add(int(r))
-        else:
-            uid = user_by_username(con, r)
-            if uid is not None:
-                out.add(uid)
-    return out
+    return set().union(*(_protected(con, r) for r in refs))
+
+
+def unmatched_entries(cfg, con) -> list[str]:
+    """Entries of the two protection lists that stand for nobody in the database: a typo protects no one."""
+    known = {r[0] for r in con.execute("SELECT user_id FROM people")}
+    return [f"{key}: {ref}" for key in ("never_message", "only_when_named")
+            for ref in cfg.get("autoresponder", {}).get(key) or [] if not _protected(con, ref) & known]
 
 
 def precheck(con, cfg, spec, user_id: int) -> str | None:
@@ -252,10 +341,10 @@ def precheck(con, cfg, spec, user_id: int) -> str | None:
     blocked = con.execute("SELECT 1 FROM views WHERE user_id=? AND (blocked=1 OR hidden_from=1) LIMIT 1",
                           (user_id,)).fetchone()
     if blocked:
-        return "blocked"
+        return "you_blocked_them"        # both flags are the owner's own choice (tg.view_item)
     cd = int(cfg.get("autoresponder", {}).get("cooldown_days", 7)) * 86400
-    recent = con.execute("SELECT 1 FROM deliveries WHERE user_id=? AND status='sent' AND sent_at>? LIMIT 1",
-                         (user_id, db.now() - cd)).fetchone()
+    recent = con.execute(f"SELECT 1 FROM deliveries WHERE user_id=? AND {REACHED} AND "
+                         "COALESCE(sent_at, created_at)>? LIMIT 1", (user_id, db.now() - cd)).fetchone()
     if recent and not by_name:       # a message the owner addressed to this person himself is not spam
         return "cooldown"
     return None
@@ -280,16 +369,36 @@ def _in_quiet(cfg, ts: int) -> datetime | None:
     return None
 
 
-def due_time(cfg, spec, ts: int | None = None) -> int:
+def delay_range(cfg, spec) -> tuple[int, int]:
+    """The delay of a rule in seconds, never shorter than min_delay_s."""
     ar = cfg.get("autoresponder", {})
     lo, hi = spec.get("delay_s") or ar.get("delay_s") or [120, 360]
     lo = max(int(ar.get("min_delay_s", 30)), int(lo))
-    hi = max(lo, int(hi))
+    return lo, max(lo, int(hi))
+
+
+def due_time(cfg, spec, ts: int | None = None) -> int:
+    lo, hi = delay_range(cfg, spec)
     due = (ts or db.now()) + random.randint(lo, hi)
     end = _in_quiet(cfg, due)
     if end is not None:
         due = int(end.timestamp()) + random.randint(0, 900)
     return due
+
+
+def add_delivery(con, cfg, rule, spec, user_id: int, peer_id: int, story_id: int, status: str,
+                 reason: str | None = None) -> int:
+    """One person for one rule. Filling a segment writes to nobody, so it is done at once, without the delay
+    and quiet hours of messages: the next story may come seconds later, and its rule looks into the segment."""
+    if status == "queued" and spec["action"]["type"] == "segment":
+        add_to_segment(con, spec["action"]["segment"], user_id)
+        status, reason = "sent", "segment"
+    variants = spec["action"].get("variants") or [""]
+    return con.execute(
+        "INSERT OR IGNORE INTO deliveries(rule_id,user_id,peer_id,story_id,status,reason,variant,created_at,"
+        "due_at,rule_digest) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (rule["id"], user_id, peer_id, story_id, status, reason, user_id % len(variants), db.now(),
+         due_time(cfg, spec) if status == "queued" else None, rule["digest"])).rowcount
 
 
 class Engine:
@@ -317,41 +426,52 @@ class Engine:
         # an event older than max_event_age_h when it is found wakes no rule.
         at = int(row.get("viewed_at") or 0)
         max_age = float(self.cfg.get("autoresponder", {}).get("max_event_age_h", 24) or 0) * 3600
+        if trigger == "reaction":
+            if not row.get("reaction_changed", True):
+                return 0             # the viewer came back; the reaction is the old one
+            # Telegram gives the date of the view only. A reaction happened between the last read of the whole
+            # list and now — so now, unless that read is too long ago (a downtime) to call the reaction fresh.
+            read = self.con.execute("SELECT full_synced FROM stories WHERE peer_id=? AND story_id=?",
+                                    (row["peer_id"], row["story_id"])).fetchone()
+            if not (read and read[0]) or db.now() - read[0] <= (max_age or 86400):
+                at = db.now()
         if max_age and at and db.now() - at > max_age:
             return 0
         made = 0
         for rule in self.rules():
-            # an active rule answers what happened after it was activated, not views of before that were
-            # read only now (at the hourly pace up to an hour of them)
-            if rule["status"] == "active" and rule["activated_at"] and at and at < rule["activated_at"]:
-                continue
-            spec = json.loads(rule["spec"])
-            if spec.get("valid_until") and \
-                    datetime.now(config.get_tz(self.cfg)).strftime("%Y-%m-%d") > str(spec["valid_until"])[:10]:
-                continue
-            want = spec["trigger"]
-            # a viewer who reacted at once arrives as a "view" with a reaction
-            if not (want == trigger or (want == "reaction" and trigger == "view" and row.get("reaction"))):
-                continue
-            if not _story_matches(self.con, rule, spec, row["peer_id"], row["story_id"]):
-                continue
-            if not _audience_matches(self.con, spec, row["user_id"], row):
-                continue
-            exists = self.con.execute("SELECT 1 FROM deliveries WHERE rule_id=? AND user_id=?",
-                                      (rule["id"], row["user_id"])).fetchone()
-            if exists:
-                continue
-            reason = precheck(self.con, self.cfg, spec, row["user_id"])
-            status = "shadow" if rule["status"] == "shadow" else ("skipped" if reason else "queued")
-            variants = spec["action"].get("variants") or [""]
-            variant = row["user_id"] % len(variants)
-            self.con.execute(
-                "INSERT OR IGNORE INTO deliveries(rule_id,user_id,peer_id,story_id,status,reason,variant,created_at,"
-                "due_at,rule_digest) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (rule["id"], row["user_id"], row["peer_id"], row["story_id"], status, reason, variant, db.now(),
-                 due_time(self.cfg, spec) if status == "queued" else None, rule["digest"]))
-            made += 1
+            try:
+                made += self._apply(rule, trigger, row, at)
+            except (TypeError, ValueError, KeyError) as exc:   # saved before the spec was checked strictly
+                log.warning("rule %s paused, its spec is broken: %s: %s", rule["id"], type(exc).__name__, exc)
+                self.con.execute("UPDATE rules SET status='paused', paused_reason=? WHERE id=?",
+                                 (f"the rule is broken ({exc}) — fix it with `rule update`", rule["id"]))
         return made
+
+    def _apply(self, rule, trigger: str, row: dict, at: int) -> int:
+        # an active rule answers what happened after it was activated, not views of before that were
+        # read only now (at the hourly pace up to an hour of them)
+        if rule["status"] == "active" and rule["activated_at"] and at and at < rule["activated_at"]:
+            return 0
+        spec = json.loads(rule["spec"])
+        if spec.get("valid_until") and \
+                datetime.now(config.get_tz(self.cfg)).strftime("%Y-%m-%d") > str(spec["valid_until"])[:10]:
+            return 0
+        want = spec["trigger"]
+        # a viewer who reacted at once arrives as a "view" with a reaction
+        if not (want == trigger or (want == "reaction" and trigger == "view" and row.get("reaction"))):
+            return 0
+        if not _story_matches(self.con, rule, spec, row["peer_id"], row["story_id"]):
+            return 0
+        if not _audience_matches(self.con, spec, row["user_id"], row):
+            return 0
+        exists = self.con.execute("SELECT 1 FROM deliveries WHERE rule_id=? AND user_id=?",
+                                  (rule["id"], row["user_id"])).fetchone()
+        if exists:
+            return 0
+        reason = precheck(self.con, self.cfg, spec, row["user_id"])
+        status = "shadow" if rule["status"] == "shadow" else ("skipped" if reason else "queued")
+        add_delivery(self.con, self.cfg, rule, spec, row["user_id"], row["peer_id"], row["story_id"], status, reason)
+        return 1
 
     def _bind_next(self, story_row: dict) -> None:
         """«The next story» means the next one after ACTIVATION: a shadow rule never binds, so a story
@@ -384,6 +504,14 @@ def segment_members(con, name: str) -> set:
         from . import analytics
         return {p["user_id"] for p in analytics.people(con, db.owner_id(con)) if p["status"] == seg["source"]}
     return set()
+
+
+def add_to_segment(con, name: str, user_id: int) -> None:
+    # a rule may fill a segment nobody created by hand; without its row the segment would look
+    # empty to the rule that targets it, and that rule would quietly match no one
+    con.execute("INSERT OR IGNORE INTO segments(name,kind,created_at) VALUES(?,'static',?)", (name, db.now()))
+    con.execute("INSERT OR IGNORE INTO segment_members(segment,user_id,added_at) VALUES(?,?,?)",
+                (name, user_id, db.now()))
 
 
 def chat_note(con, name: str) -> str:
@@ -474,6 +602,13 @@ def segment_cli(cfg, args) -> int:
         con.execute("DELETE FROM segments WHERE name=?", (args.name,))
         con.execute("DELETE FROM state WHERE k=?", (f"chat_segment:{args.name}",))
         print("deleted")
+        # a new segment under the same name may be other people: the owner confirms the rule again
+        for rule in con.execute("SELECT * FROM rules WHERE status='active' AND "
+                                "json_extract(spec,'$.audience.segment')=?", (args.name,)).fetchall():
+            con.execute("UPDATE rules SET status='paused', paused_reason=? WHERE id=?",
+                        (f"its segment {args.name!r} was deleted", rule["id"]))
+            n = _drop_queue(con, rule["id"], "segment deleted")
+            print(f"rule {rule['id']} «{rule['name']}» wrote to this segment — paused, {n} queued message(s) cancelled")
         return 0
     return 1
 
@@ -509,7 +644,7 @@ def _summary(con, cfg, rule) -> str:
              f"  when: {spec['trigger']} on {stories}"
              + (" — also to the people who already did it (sent right after activation)"
                 if spec.get("include_seen") else ""),
-             f"  who:  {audience}; limited to {scope}"]
+             f"  who:  {audience}" + (f"; limited to {scope}" if ac["type"] == "dm" else "")]
     if ac["type"] == "dm":
         for i, v in enumerate(ac["variants"]):
             lines.append(f"  sends{f' (variant {i + 1})' if len(ac['variants']) > 1 else ''}: {v}")
@@ -519,10 +654,15 @@ def _summary(con, cfg, rule) -> str:
         lines.append(f"  action: add to segment {ac['segment']!r}")
     lim = spec.get("limits") or {}
     ar = cfg.get("autoresponder", {})
-    lines.append(f"  limits: rule {lim.get('per_day', '—')}/day, {lim.get('total', '—')} total; account "
-                 f"{ar.get('caps', {}).get(spec['scope'])}/day for scope {spec['scope']}, "
-                 f"{ar.get('caps', {}).get('per_hour')}/hour; delay {spec.get('delay_s') or ar.get('delay_s')} s; "
-                 f"quiet hours {ar.get('quiet_hours')}")
+    timing = f"delay {spec.get('delay_s') or ar.get('delay_s')} s; quiet hours {ar.get('quiet_hours')}"
+    if ac["type"] == "dm":
+        lines.append(f"  limits: rule {lim.get('per_day', '—')}/day, {lim.get('total', '—')} total; account "
+                     f"{ar.get('caps', {}).get(spec['scope'])}/day for scope {spec['scope']}, "
+                     f"{ar.get('caps', {}).get('per_hour')}/hour; {timing}")
+    elif ac["type"] == "notify":
+        lines.append(f"  limits: none, works with the autoresponder off; {timing}")
+    else:
+        lines.append("  limits: none, works with the autoresponder off; no delay, no quiet hours")
     counts = dict(con.execute("SELECT status, COUNT(*) FROM deliveries WHERE rule_id=? GROUP BY status",
                               (rule["id"],)).fetchall())
     if counts:
@@ -554,7 +694,8 @@ EVENT_WORD = {"view": "views", "reaction": "reactions", "reply": "replies"}
 
 def simulate(con, cfg, rule) -> dict:
     """Who would match among the already collected events of the targeted stories (no sending): replies for a
-    reply rule, reactions for a reaction rule, views for a view rule. `would_send` passes the offline checks;
+    reply rule, reactions for a reaction rule, views for a view rule. People the rule is final for (FINAL) are
+    left out as `already_handled`, exactly as at the activation. `would_send` passes the offline checks;
     limits, quiet hours and the checks made right before a message (a fresh profile, chat membership) can still
     hold some back."""
     spec = json.loads(rule["spec"])
@@ -568,6 +709,8 @@ def simulate(con, cfg, rule) -> dict:
         ids = [r[0] for r in con.execute("SELECT story_id FROM stories WHERE peer_id=? ORDER BY posted_at DESC "
                                          "LIMIT 5", (owner,))]
     match, targets, reasons = [], [], {}
+    handled = {r[0] for r in con.execute(f"SELECT user_id FROM deliveries WHERE rule_id=? AND status IN {FINAL}",
+                                         (rule["id"],))}
     seen, outside, events = set(), set(), 0
     for sid in ids:
         if not _story_matches(con, rule, spec, owner, sid):
@@ -580,7 +723,7 @@ def simulate(con, cfg, rule) -> dict:
                 outside.add(v["user_id"])
                 continue
             seen.add(v["user_id"])
-            r = precheck(con, cfg, spec, v["user_id"])
+            r = "already_handled" if v["user_id"] in handled else precheck(con, cfg, spec, v["user_id"])
             if r:
                 reasons[r] = reasons.get(r, 0) + 1
             else:
@@ -596,18 +739,14 @@ def simulate(con, cfg, rule) -> dict:
 def queue_seen(con, cfg, rule) -> int:
     """include_seen: at the activation, the people who already viewed (reacted, replied to) the stories named
     by id are queued as if their event came now. Every guard of the sender still holds: limits, quiet hours,
-    the kill switch, a fresh profile right before the message. Returns how many were queued."""
+    the kill switch, a fresh profile right before the message. Returns how many were queued (for a segment
+    rule: added)."""
     spec = json.loads(rule["spec"])
     if not spec.get("include_seen"):
         return 0
-    owner, n = db.owner_id(con), 0
-    variants = spec["action"].get("variants") or [""]
-    for uid, sid in simulate(con, cfg, rule)["targets"]:
-        n += con.execute(
-            "INSERT OR IGNORE INTO deliveries(rule_id,user_id,peer_id,story_id,status,variant,created_at,due_at,"
-            "rule_digest) VALUES(?,?,?,?,'queued',?,?,?,?)",
-            (rule["id"], uid, owner, sid, uid % len(variants), db.now(), due_time(cfg, spec), rule["digest"])).rowcount
-    return n
+    owner = db.owner_id(con)
+    return sum(add_delivery(con, cfg, rule, spec, uid, owner, sid, "queued")
+               for uid, sid in simulate(con, cfg, rule)["targets"])
 
 
 def _drop_queue(con, rule_id: int, reason: str, also_shadow: bool = False) -> int:
@@ -617,6 +756,44 @@ def _drop_queue(con, rule_id: int, reason: str, also_shadow: bool = False) -> in
     if also_shadow:
         con.execute("DELETE FROM deliveries WHERE rule_id=? AND status='shadow'", (rule_id,))
     return n
+
+
+def _preview(con, cfg, rule) -> None:
+    from .sender import render
+    spec = json.loads(rule["spec"])
+    kind, ar = spec["action"]["type"], cfg.get("autoresponder", {})
+    sim = simulate(con, cfg, rule)
+    n = len(sim["would_send"])
+    if sim["stories"]:
+        would = {"dm": f"would send to {n}", "notify": f"would notify you about {n}", "segment": f"would add {n}"}
+        print(f"  on {sim['events']} already collected {sim['event']} of {sim['stories']}: {would[kind]}"
+              + (", excluded: " + ", ".join(f"{k} {v}" for k, v in sim["excluded"].items())
+                 if sim["excluded"] else ""))
+    if spec.get("include_seen") and n:
+        now = {"dm": f"{n} message(s) to the people", "notify": f"{n} notification(s) to you about the people",
+               "segment": f"{n} added to the segment: the people"}
+        print(f"  on activation: {now[kind]} who already did it")
+    if kind != "dm":
+        return
+    if n and not spec.get("include_seen") and spec["stories"]["mode"] == "ids":
+        print("  NOTE: people who already did it get nothing — add \"include_seen\": true to write to them too")
+    variants = spec["action"]["variants"]
+    if any("{first_name}" in v or "{name}" in v for v in variants):
+        print("  NOTE: the name is what Telegram gives this account: for a contact, as saved in your address book."
+              + (" The text as they would get it:" if n else ""))
+        for uid in sim["would_send"][:3]:
+            p = con.execute("SELECT * FROM people WHERE user_id=?", (uid,)).fetchone()
+            print(f"    {'@' + p['username'] if p['username'] else uid}: {render(variants[uid % len(variants)], p)}")
+    unmatched = unmatched_entries(cfg, con)
+    if unmatched:
+        print("  NOTE: these protection entries match nobody the service knows, check the spelling: "
+              + ", ".join(unmatched))
+    for error in cfg.get("config_errors") or []:
+        print(f"  NOTE: nothing is sent until the config is fixed — {error}")
+    if not ar.get("enabled"):
+        print("  NOTE: autoresponder.enabled is false in the config — even an active rule sends nothing.")
+    if str(db.get_state(con, "kill_switch", "0")) == "1":
+        print("  NOTE: everything is stopped (`stories.py stop`) — run `stories.py start` before the activation.")
 
 
 def cli(cfg, args) -> int:
@@ -644,6 +821,13 @@ def cli(cfg, args) -> int:
     rule = con.execute("SELECT * FROM rules WHERE id=?", (args.id,)).fetchone()
     if rule is None:
         raise SystemExit(f"no rule {args.id}")
+    if rule["status"] == "done" and a not in ("show", "delete"):
+        raise SystemExit(f"rule {args.id} was deleted — create a new one")
+    if a in ("preview", "activate"):
+        try:
+            normalize(json.loads(rule["spec"]), cfg)     # it may be saved by a version that checked less
+        except SystemExit as exc:
+            raise SystemExit(f"rule {args.id} cannot work as it is: {exc}. Fix it with `rule update {args.id}`") from exc
     if a == "show":
         print(_summary(con, cfg, rule))
         for d in con.execute("SELECT d.*, p.first_name, p.last_name, p.username FROM deliveries d LEFT JOIN people p "
@@ -663,38 +847,43 @@ def cli(cfg, args) -> int:
         return 0
     if a == "preview":
         print(_summary(con, cfg, rule))
-        sim = simulate(con, cfg, rule)
-        if sim["stories"]:
-            print(f"  on {sim['events']} already collected {sim['event']} of {sim['stories']}: "
-                  f"would send to {len(sim['would_send'])}"
-                  + (", excluded: " + ", ".join(f"{k} {v}" for k, v in sim["excluded"].items())
-                     if sim["excluded"] else ""))
-        spec = json.loads(rule["spec"])
-        if spec.get("include_seen") and sim["would_send"]:
-            print(f"  on activation: {len(sim['would_send'])} message(s) to the people who already did it")
-        elif sim["would_send"] and spec["action"]["type"] == "dm" and spec["stories"]["mode"] == "ids":
-            print("  NOTE: people who already did it get nothing — add \"include_seen\": true to write to them too")
-        if not cfg.get("autoresponder", {}).get("enabled"):
-            print("  NOTE: autoresponder.enabled is false in the config — even an active rule sends nothing.")
+        _preview(con, cfg, rule)
         print(f"To activate exactly this: `rule activate {rule['id']} --confirm {rule['digest']}`")
         return 0
     if a == "activate":
         if args.confirm != rule["digest"]:
             raise SystemExit("confirmation does not match the current rule — run `rule preview` again and show "
                              "the owner what will be sent")
-        is_dm = json.loads(rule["spec"])["action"]["type"] == "dm"
-        if is_dm and not cfg.get("autoresponder", {}).get("enabled"):
-            raise SystemExit("autoresponder.enabled is false in the config — the owner switches it on there first")
-        # the digest is checked again inside the write: an update between preview and activation loses
-        cur = con.execute("UPDATE rules SET status='active', activated_at=?, paused_reason=NULL, bound_story_id=NULL "
-                          "WHERE id=? AND digest=? AND status IN ('shadow','paused')",
-                          (db.now(), args.id, args.confirm))
-        if cur.rowcount != 1:
-            raise SystemExit("the rule changed or is not in shadow/paused — run `rule preview` again")
-        _drop_queue(con, args.id, "rule re-activated", also_shadow=True)
-        seen = queue_seen(con, cfg, rule)
-        print(f"Rule {args.id} is ACTIVE." + (f" {seen} message(s) queued for the people who already did it."
-                                              if seen else "") + " Stop everything at once: `stories.py stop`.")
+        kind = json.loads(rule["spec"])["action"]["type"]
+        if kind == "dm":
+            if cfg.get("config_errors"):
+                raise SystemExit("nothing can be sent until the config is fixed — " + "; ".join(cfg["config_errors"]))
+            if not cfg.get("autoresponder", {}).get("enabled"):
+                raise SystemExit("autoresponder.enabled is false in the config — the owner switches it on there first")
+            if str(db.get_state(con, "kill_switch", "0")) == "1":
+                raise SystemExit("everything is stopped (`stories.py stop` or Telegram's anti-spam limit) — when the "
+                                 "owner says so, run `stories.py start`, then activate again")
+        # One transaction: a crash halfway must not leave an active rule with half of its queue. The digest is
+        # checked again inside the write: an update between preview and activation loses
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            cur = con.execute("UPDATE rules SET status='active', activated_at=?, paused_reason=NULL, "
+                              "bound_story_id=NULL WHERE id=? AND digest=? AND status IN ('shadow','paused')",
+                              (db.now(), args.id, args.confirm))
+            if cur.rowcount != 1:
+                raise SystemExit("the rule changed or is not in shadow/paused — run `rule preview` again")
+            # the owner has just confirmed the rule anew: whoever it skipped or cancelled before is open again
+            con.execute(f"DELETE FROM deliveries WHERE rule_id=? AND status NOT IN {FINAL}", (args.id,))
+            seen = queue_seen(con, cfg, rule)
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        done = {"dm": f" {seen} message(s) queued for the people who already did it.",
+                "notify": f" {seen} notification(s) queued about the people who already did it.",
+                "segment": f" {seen} people who already did it added to the segment."}
+        print(f"Rule {args.id} is ACTIVE." + (done[kind] if seen else "")
+              + " Stop everything at once: `stories.py stop`.")
         return 0
     if a == "shadow":
         con.execute("UPDATE rules SET status='shadow', activated_at=NULL, bound_story_id=NULL WHERE id=?", (args.id,))

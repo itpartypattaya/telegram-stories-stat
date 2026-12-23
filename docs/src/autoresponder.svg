@@ -37,5 +37,5 @@
 <text x="558" y="388" fill="#e2e8f0" font-size="10.5">15/hour · quiet hours 22–09</text>
 <circle cx="546" cy="410" r="3" fill="#fb7185"/>
 <text x="558" y="414" fill="#e2e8f0" font-size="10.5">PEER_FLOOD → everything stops</text>
-<text x="30" y="482" fill="#94a3b8" font-size="10">someone hid your stories after a message → rule pauses</text>
+<text x="30" y="482" fill="#94a3b8" font-size="10">a recipient has blocked you → rule pauses</text>
 </svg>

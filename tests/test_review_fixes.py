@@ -6,7 +6,7 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from _helpers import FakeApi, TempHome, make, no_sleep, story, user, view
+from _helpers import FakeApi, PrivateChat, TempHome, make, no_sleep, story, user, view
 
 from tgstories import analytics, collector, config, db, notify, rules, sender, tables
 
@@ -45,15 +45,11 @@ def rule_args(action, rid, **kw):
 
 class FakeClient:
     def __init__(self, on_lookup=None):
-        self.sent, self.get_kwargs, self.on_lookup = [], [], on_lookup
+        self.sent, self.on_lookup = [], on_lookup
 
     async def send_message(self, peer, text, **kw):
         self.sent.append(text)
         return SimpleNamespace(id=len(self.sent))
-
-    async def get_messages(self, peer, **kw):
-        self.get_kwargs.append(kw)
-        return []
 
 
 class FakeSendApi:
@@ -206,10 +202,11 @@ class SendGuards(unittest.TestCase):
         with TempHome() as home:
             cfg = write_cfg(home, skip_if_owner_wrote_hours=24)
             con = base_db()
-            client = FakeClient()
-            s = sender.Sender(FakeSendApi(client), con, cfg)
-            asyncio.run(s._owner_wrote_recently(SimpleNamespace()))
-            self.assertEqual(client.get_kwargs[-1].get("from_user"), "me")
+            for history, wrote in (([(False, 60), (True, 300)], True),        # they answered last
+                                   ([(True, 300)], True),
+                                   ([(False, 60), (True, 2 * 86400)], False), ([(False, 60)], False), ([], False)):
+                s = sender.Sender(FakeSendApi(PrivateChat(history)), con, cfg)
+                self.assertEqual(asyncio.run(s._owner_wrote_recently(SimpleNamespace())), wrote, history)
 
 
 class CollectionAndMetrics(unittest.TestCase):

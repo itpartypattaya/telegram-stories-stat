@@ -13,7 +13,7 @@ Loops (intervals from the config `poll` section):
 Plus a handler for incoming private messages: replies to stories and replies to
 automatic messages.
 
-Exit codes: 0 stop, 3 session terminated (systemd does not restart on 3).
+Exit codes: 0 stop, 3 the session or the account is gone (systemd does not restart on 3).
 """
 from __future__ import annotations
 
@@ -27,8 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from tgstories import chats, config, db, notify, pace, reports, tg  # noqa: E402
-from tgstories.collector import Collector, ingest_private_message  # noqa: E402
-from tgstories.rules import Engine  # noqa: E402
+from tgstories.collector import Collector, ingest_private_message, rules_hook  # noqa: E402
 from tgstories.sender import Sender  # noqa: E402
 
 log = logging.getLogger("telegram-stories")
@@ -62,8 +61,7 @@ async def every(interval, fn, name: str, stop: asyncio.Event, tick: float = 60):
         except SystemExit:
             raise
         except Exception as exc:  # noqa: BLE001 — keep the service alive, log the cause
-            if type(exc).__name__ in ("AuthKeyUnregisteredError", "SessionRevokedError", "AuthKeyDuplicatedError",
-                                      "UserDeactivatedError", "UserDeactivatedBanError"):
+            if type(exc).__name__ in tg.SESSION_GONE:
                 raise
             log.warning("%s: %s: %s", name, type(exc).__name__, exc)
         began = time.monotonic()
@@ -77,16 +75,12 @@ async def every(interval, fn, name: str, stop: asyncio.Event, tick: float = 60):
                 pass
 
 
-SESSION_GONE = {"AuthKeyUnregisteredError", "SessionRevokedError", "AuthKeyDuplicatedError", "SessionExpiredError",
-                "UserDeactivatedError", "UserDeactivatedBanError"}
-
-
 def run() -> int:
     """Any loss of the session, at any stage, ends with exit 3 — systemd must not restart into the same error."""
     try:
         return asyncio.run(main())
     except Exception as exc:  # noqa: BLE001
-        if type(exc).__name__ in SESSION_GONE:
+        if type(exc).__name__ in tg.SESSION_GONE:
             log.error("the stories session is gone (%s) — log in again with `stories.py login`", type(exc).__name__)
             return EXIT_SESSION_GONE
         raise
@@ -119,7 +113,6 @@ async def main() -> int:
     # the account's username decides the story links; a change since the last start rebuilds them
     db.upsert_peer(con, me.id, "self", " ".join(x for x in (me.first_name, me.last_name) if x), tg.username_of(me))
     api = tg.Api(client)
-    engine = Engine(con, cfg)
 
     async def alert(md: str) -> bool:
         return await notify.send_async(cfg, md, client)
@@ -130,14 +123,7 @@ async def main() -> int:
         log.warning("%d automatic message(s) were interrupted while sending last time — marked failed, not resent",
                     stuck)
 
-    def on_event(kind, row):
-        try:
-            engine.on_event(kind, row)
-            if kind in ("view", "view_changed") and (row.get("hidden_from") or row.get("blocked")):
-                sender.on_hidden(row["user_id"])
-        except Exception:  # noqa: BLE001
-            log.exception("rules engine")
-
+    on_event = rules_hook(con, cfg, reread=True)
     col = Collector(api, con, cfg, me.id, on_view=on_event)
     poll = cfg.get("poll", {})
     stop = asyncio.Event()
@@ -243,10 +229,10 @@ async def main() -> int:
         exc = t.exception() if not t.cancelled() else None
         if exc is not None:
             name = type(exc).__name__
-            if name in ("AuthKeyUnregisteredError", "SessionRevokedError", "AuthKeyDuplicatedError"):
-                log.error("the stories session was terminated (%s) — log in again with `stories.py login`", name)
+            if name in tg.SESSION_GONE:
+                log.error("the stories session is gone (%s) — log in again with `stories.py login`", name)
                 try:
-                    notify.send_bot(cfg, "⛔ telegram-stories: the session was terminated in Telegram. "
+                    notify.send_bot(cfg, f"⛔ telegram-stories: Telegram ended the session ({name}). "
                                          "Run `stories.py login` to resume collecting.")
                 except Exception:  # noqa: BLE001
                     pass

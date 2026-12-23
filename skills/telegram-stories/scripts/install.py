@@ -3,7 +3,8 @@
 
   install.py                    everything in one go: Telethon + qrcode if missing, data folder, database,
                                 config, then — in a terminal — the QR login, the service, the history import
-  install.py --python PATH      interpreter for the service (default: this one)
+  install.py --python PATH      interpreter for the service (default: this one, or the one of the last
+                                install when Telethon lives there and not here)
   install.py --backfill         import story history without asking
   install.py --no-deps          do not pip-install anything
   install.py --no-login         do not start the QR login even in a terminal
@@ -27,7 +28,7 @@ SCRIPTS = Path(__file__).resolve().parent
 SKILL = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
 
-from tgstories import __version__, config, db  # noqa: E402
+from tgstories import __version__, config, db, notify  # noqa: E402
 
 UNIT_NAME = "telegram-stories.service"
 
@@ -115,11 +116,12 @@ def ensure_config() -> None:
     say(True, f"config created: {path} (timezone: {example['timezone'] or 'machine local'})")
 
 
-def install_unit(python: str, start: bool) -> None:
+def install_unit(python: str, start: bool) -> bool:
+    """False when the service was to be started and did not start."""
     if not shutil.which("systemctl"):
         say(None, "no systemd here — run the service yourself: "
                   f"{python} {SCRIPTS / 'daemon.py'} (e.g. in tmux or with nohup)")
-        return
+        return True
     text = (SKILL / "templates" / UNIT_NAME).read_text(encoding="utf-8")
     env_lines = [f"Environment={systemd_quote('HERMES_HOME=' + str(config.hermes_home()))}"]
     for key in ("STORIES_HOME", "STORIES_CONFIG", "STORIES_ENV_FILE"):
@@ -144,9 +146,11 @@ def install_unit(python: str, start: bool) -> None:
         subprocess.run(["systemctl", "--user", "restart", UNIT_NAME], check=False)
         state = subprocess.run(["systemctl", "--user", "is-active", UNIT_NAME], capture_output=True,
                                text=True).stdout.strip()
-        say(state == "active", f"service {state}")
-    else:
-        say(None, "service not started yet — it starts after `stories.py login` and `install.py` again")
+        say(state == "active", f"service {state}" + (
+            "" if state == "active" else f" — see: journalctl --user -u {UNIT_NAME} -n 30"))
+        return state == "active"
+    say(None, "service not started yet — it starts after `stories.py login` and `install.py` again")
+    return True
 
 
 def uninstall(purge: bool) -> int:
@@ -159,19 +163,25 @@ def uninstall(purge: bool) -> int:
     if purge:
         d = config.data_dir()
         removed = 0
-        for sub in ("thumbs", "exports"):
+        for sub in ("thumbs", "exports", "dashboard"):
             for f in (d / sub).glob("*") if (d / sub).exists() else []:
-                f.unlink()
-                removed += 1
-            if (d / sub).exists():
+                if f.is_file():
+                    f.unlink()
+                    removed += 1
+            if (d / sub).exists() and not any((d / sub).iterdir()):
                 (d / sub).rmdir()
         for name in ("stories.db", "stories.db-wal", "stories.db-shm", "daemon.lock", "login-pending.json"):
             if (d / name).exists():
                 (d / name).unlink()
                 removed += 1
-        if d.exists() and not any(d.iterdir()):
+        left = sorted(p.name for p in d.iterdir()) if d.exists() else []
+        if d.exists() and not left:
             d.rmdir()
         say(True, f"data removed from {d} ({removed} files)")
+        if left:
+            say(None, f"left in {d}, not made by this skill: {', '.join(left)}")
+        say(None, "dashboards saved elsewhere with --out, and files you sent to somebody, are not touched: they "
+                  "hold the names of your viewers")
     session_env = config.load_config().get("session_env", "STORIES_SESSION_STRING")
     print(f"Also terminate the \"Hermes Stories\" session in Telegram (Settings → Devices) and delete "
           f"{session_env} from {config.env_file()}.")
@@ -186,7 +196,7 @@ def main() -> int:
     p.add_argument("--install-deps", action="store_true", help="kept for old instructions; deps are the default")
     p.add_argument("--no-deps", action="store_true")
     p.add_argument("--no-login", action="store_true")
-    p.add_argument("--python", default=sys.executable)
+    p.add_argument("--python")
     p.add_argument("--no-service", action="store_true")
     p.add_argument("--backfill", action="store_true")
     args = p.parse_args()
@@ -205,8 +215,13 @@ def main() -> int:
     if sys.version_info < (3, 10):
         say(False, "Python 3.10+ is required")
         return 1
-    python = str(Path(args.python))
+    python = str(Path(args.python or sys.executable))
     ver = telethon_version(python)
+    if not ver and not args.python and config.db_path().exists():
+        # run again to update: a service with its own environment stays in it
+        last = db.get_meta(db.connect(), "python")
+        if last and Path(last).exists() and module_present(last, "telethon"):
+            python, ver = last, telethon_version(last)
     has_qr = module_present(python, "qrcode")
     missing = ([DEP_TELETHON] if not ver else []) + ([DEP_QRCODE] if not has_qr else [])
     if missing and not args.no_deps:
@@ -214,8 +229,23 @@ def main() -> int:
         subprocess.run([python, "-m", "pip", "install", "--quiet", "--upgrade", *missing], check=False)
         ver = telethon_version(python)
         has_qr = module_present(python, "qrcode")
-    say(bool(ver) or None, f"telethon {ver} for {python}" if ver else
-        f"telethon missing or too old for {python} — run without --no-deps (or install {DEP_TELETHON} yourself)")
+    problems = []
+    if ver:
+        say(True, f"telethon {ver} for {python}")
+    elif args.no_deps:
+        say(None, f"telethon missing or too old for {python} — run without --no-deps (or install {DEP_TELETHON} "
+                  "yourself)")
+    else:
+        # Debian 12+, Ubuntu 23.04+ and others close the system Python to pip (PEP 668); some Pythons have no pip
+        problems.append("Telethon is not installed")
+        venv = config.hermes_home() / "telegram-stories-venv"
+        vpy = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        say(False, f"telethon could not be installed for {python} (pip's own message is above). Give the service its "
+                   "own environment — run these three lines:\n"
+                   f'       "{python}" -m venv "{venv}"\n'
+                   f'       "{vpy}" -m pip install "{DEP_TELETHON}" "{DEP_QRCODE}"\n'
+                   f'       "{python}" "{SCRIPTS / "install.py"}" --python "{vpy}"\n'
+                   "     (Debian/Ubuntu: if the first line fails, install the package python3-venv)")
     say(has_qr or None, "qrcode for the QR login" if has_qr else
         "qrcode missing — login falls back to phone + code")
 
@@ -232,8 +262,13 @@ def main() -> int:
     db.set_meta(con, "installed_version", __version__)
     say(True, f"database ready: {config.db_path()} (schema v{con.execute('PRAGMA user_version').fetchone()[0]})")
     ensure_config()
+    cfg = config.load_config()
+    where, shared = notify.destination(cfg)
+    say(None if shared else True, f"reports with the names of your viewers go to: {where}" + (
+        "\n     Everybody there will see them. To keep them to yourself set notify.via: \"saved\" or your own "
+        f"notify.chat_id in {config.config_path()}" if shared else ""))
 
-    session_env = config.load_config().get("session_env") or "STORIES_SESSION_STRING"
+    session_env = cfg.get("session_env") or "STORIES_SESSION_STRING"
     session = config.secret(session_env)
     just_logged_in = False
     if not session and ver and sys.stdin.isatty() and not args.no_login:
@@ -247,7 +282,8 @@ def main() -> int:
                   f"       {python} {SCRIPTS / 'stories.py'} login\n"
                   "     (it shows a QR to scan), then run install.py again to start the service.")
     if not args.no_service:
-        install_unit(python, start=bool(session and ver))
+        if not install_unit(python, start=bool(session and ver)):
+            problems.append("the service did not start")
 
     from tgstories import doctor
     rich = doctor.rich_messages_enabled()
@@ -262,9 +298,15 @@ def main() -> int:
     if want_backfill:
         if not session:
             say(False, "backfill needs the session — log in first")
-        else:
-            subprocess.run([python, str(SCRIPTS / "stories.py"), "backfill"], check=False)
-    print("Done. Health check any time: install.py --check")
+            problems.append("the history was not imported")
+        elif subprocess.run([python, str(SCRIPTS / "stories.py"), "backfill"], check=False).returncode != 0:
+            say(False, "the history import stopped — run `stories.py backfill`, it goes on from where it stopped")
+            problems.append("the history import did not finish")
+    if problems:
+        print("NOT finished: " + "; ".join(problems) + ". Fix it as said above and run install.py again.")
+        return 1
+    print("Done. Health check any time: install.py --check" if session else
+          "Installed; the service waits for the login (see above). Health check any time: install.py --check")
     return 0
 
 
