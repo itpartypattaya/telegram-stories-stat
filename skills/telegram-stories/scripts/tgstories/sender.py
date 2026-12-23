@@ -132,11 +132,10 @@ class Sender:
     def _too_old(self, d, spec) -> bool:
         """After a downtime: a message this long after the moment it was meant to go reads as surveillance. That
         moment is after the rule's own delay and, when it falls into quiet hours, in the morning."""
-        ar = self.cfg.get("autoresponder", {})
-        max_age = float(ar.get("max_event_age_h", 24)) * 3600
+        max_age = float(self.cfg.get("autoresponder", {}).get("max_event_age_h", 24)) * 3600
         if not max_age or not d["created_at"]:
             return False
-        meant = d["created_at"] + int((spec.get("delay_s") or ar["delay_s"])[-1])
+        meant = d["created_at"] + rules.delay_range(self.cfg, spec)[1]
         morning = rules._in_quiet(self.cfg, meant)
         return db.now() - (morning.timestamp() if morning else meant) > max_age
 

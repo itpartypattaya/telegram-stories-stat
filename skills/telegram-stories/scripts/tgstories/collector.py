@@ -321,8 +321,8 @@ class Collector:
                          "WHERE peer_id=? AND story_id=?",
                          (available, available, db.now(), views_count, views_count, peer_id, story_id))
         if full:   # only a full read has seen every viewer's current reaction
-            self.con.execute("UPDATE stories SET listed_reactions=COALESCE(?, listed_reactions) "
-                             "WHERE peer_id=? AND story_id=?", (reactions_count, peer_id, story_id))
+            self.con.execute("UPDATE stories SET listed_reactions=COALESCE(?, listed_reactions), full_synced=? "
+                             "WHERE peer_id=? AND story_id=?", (reactions_count, db.now(), peer_id, story_id))
         if new_rows:
             log.info("story %s: +%d viewer(s), %d listed", story_id, new_rows, listed)
         return new_rows

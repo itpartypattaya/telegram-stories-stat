@@ -369,11 +369,16 @@ def _in_quiet(cfg, ts: int) -> datetime | None:
     return None
 
 
-def due_time(cfg, spec, ts: int | None = None) -> int:
+def delay_range(cfg, spec) -> tuple[int, int]:
+    """The delay of a rule in seconds, never shorter than min_delay_s."""
     ar = cfg.get("autoresponder", {})
     lo, hi = spec.get("delay_s") or ar.get("delay_s") or [120, 360]
     lo = max(int(ar.get("min_delay_s", 30)), int(lo))
-    hi = max(lo, int(hi))
+    return lo, max(lo, int(hi))
+
+
+def due_time(cfg, spec, ts: int | None = None) -> int:
+    lo, hi = delay_range(cfg, spec)
     due = (ts or db.now()) + random.randint(lo, hi)
     end = _in_quiet(cfg, due)
     if end is not None:
@@ -424,9 +429,9 @@ class Engine:
         if trigger == "reaction":
             if not row.get("reaction_changed", True):
                 return 0             # the viewer came back; the reaction is the old one
-            # Telegram gives the date of the view only. A reaction happened between the last read of the list and
-            # now — so now, unless that read is too long ago (a downtime) to call the reaction fresh.
-            read = self.con.execute("SELECT list_synced FROM stories WHERE peer_id=? AND story_id=?",
+            # Telegram gives the date of the view only. A reaction happened between the last read of the whole
+            # list and now — so now, unless that read is too long ago (a downtime) to call the reaction fresh.
+            read = self.con.execute("SELECT full_synced FROM stories WHERE peer_id=? AND story_id=?",
                                     (row["peer_id"], row["story_id"])).fetchone()
             if not (read and read[0]) or db.now() - read[0] <= (max_age or 86400):
                 at = db.now()

@@ -476,6 +476,11 @@ class LateQueue(unittest.TestCase):
         self.assertEqual(self.outcome(now, now - 5 * DAY), ([], ("skipped", "too_old")))
         self.assertEqual(self.outcome(now, now - 5 * DAY, max_event_age_h=0)[1][0], "sent")    # switched off
 
+    def test_a_long_minimum_delay_is_not_a_downtime(self):
+        now = db.now()
+        self.assertEqual(self.outcome(now, now - 2 * DAY, min_delay_s=2 * DAY)[1][0], "sent")
+        self.assertEqual(self.outcome(now, now - 4 * DAY, min_delay_s=2 * DAY)[1], ("skipped", "too_old"))
+
     def test_the_night_does_not_count(self):
         at = lambda d, h, m=0: int(datetime(2026, 1, d, h, m, tzinfo=timezone.utc).timestamp())  # noqa: E731
         night = {"quiet_hours": ["22:00", "09:00"], "max_event_age_h": 2}
@@ -525,8 +530,17 @@ class Reactions(unittest.TestCase):
         self.assertIsNone(self.read(view(10, self.now - 5, "❤")))
 
     def test_a_reaction_of_unknown_age_after_a_downtime(self):
-        self.con.execute("UPDATE stories SET list_synced=?", (self.now - 3 * DAY,))
+        self.con.execute("UPDATE stories SET list_synced=?, full_synced=?", (self.now - 3 * DAY,) * 2)
         self.assertIsNone(self.read(view(10, self.now - 2 * DAY, "❤")))
+
+    def test_a_new_viewer_does_not_make_an_old_reaction_fresh(self):
+        self.con.execute("UPDATE stories SET list_synced=?, full_synced=?", (self.now - 3 * DAY,) * 2)
+        views = [view(11, self.now - 60), view(10, self.now - HOUR), view(12, self.now - 2 * DAY, "❤")]
+        seen(self.con, 12, 2 * DAY)
+        self.api.stories[100] = (self.api.stories[100][0], views)
+        asyncio.run(self.col.fetch_views(100))              # stops at the first viewer it knows
+        asyncio.run(self.col.fetch_views(100, full=True))
+        self.assertNotIn((self.rid, 12), states(self.con))
 
     def test_reacted_needs_the_reaction_trigger(self):
         for over in ({}, {"trigger": "view"}, {"trigger": "reply"}):
