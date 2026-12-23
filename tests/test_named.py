@@ -7,10 +7,9 @@ import contextlib
 import io
 import json
 import unittest
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from _helpers import TempHome, story, user
+from _helpers import PrivateChat, TempHome, story, user
 
 from tgstories import collector, config, db, rules, sender
 
@@ -21,18 +20,8 @@ class SendApi:
     """Sends into a list; the owner wrote to everyone a minute ago."""
 
     def __init__(self):
-        self.sent = []
-        api = self
-
-        class Client:
-            async def send_message(self, peer, text, **kw):
-                api.sent.append((peer.user_id, text))
-                return SimpleNamespace(id=len(api.sent))
-
-            async def get_messages(self, peer, limit=1, from_user=None):
-                return [SimpleNamespace(date=datetime.now(timezone.utc))]
-
-        self.client = Client()
+        self.client = PrivateChat([(True, 60)])
+        self.sent = self.client.sent
 
     async def input_user(self, user_id, access_hash):
         return SimpleNamespace(user_id=user_id)

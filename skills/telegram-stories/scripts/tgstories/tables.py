@@ -95,6 +95,9 @@ class Table:
         w.writeheader()
         comma = delimiter == ";"   # spreadsheets that split on ";" read decimals with a comma (1,5 not 1.5)
         for r in self.plain:
+            # a viewer named "=HYPERLINK(…)" must stay a name in Excel, not become a formula; numbers stay numbers
+            r = {k: "'" + v if isinstance(v, str) and re.match(r"[\s\x00-\x1f]*[=+\-@]", v) else v
+                 for k, v in r.items()}
             if comma:
                 r = {k: (str(v).replace(".", ",") if isinstance(v, float) else v) for k, v in r.items()}
             w.writerow(r)
@@ -534,6 +537,11 @@ def export_csv(cfg: dict, what: str, period: str = "all") -> Path:
     start, end = analytics.parse_period(period, None, None, tz)
     if what == "people":
         tb = people_table(con, cfg, peer_id)
+        if start:       # a period: who viewed something in it
+            viewed = {r[0] for r in con.execute("SELECT user_id FROM views WHERE peer_id=? AND (first_viewed_at "
+                                                "BETWEEN ? AND ? OR viewed_at BETWEEN ? AND ?)",
+                                                (peer_id, start, end, start, end))}
+            tb.plain = [p for p in tb.plain if p["user_id"] in viewed]
     elif what == "stories":
         tb = summary_table(con, cfg, peer_id, start, end)
     else:

@@ -50,7 +50,8 @@ class Collector:
 
     def _ingest_stories(self, items, peer_id: int) -> list[int]:
         ids = []
-        for s in items or []:
+        # oldest first: the archive comes newest first, and a rule on "the next story" takes the first one it is told of
+        for s in sorted(items or [], key=lambda s: int(s.id)):
             row = tg.story_row(s, peer_id)
             if row is None:
                 continue
@@ -292,13 +293,15 @@ class Collector:
                             "VALUES(?,?,?,?,?,?)",
                             (row["peer_id"], row["story_id"], row["actor_id"], row["kind"], row["value"], row["at"]))
                     continue
+                old = self.con.execute("SELECT reaction FROM views WHERE peer_id=? AND story_id=? AND user_id=?",
+                                       (peer_id, story_id, row["user_id"])).fetchone()
                 outcome = db.upsert_view(self.con, row)
                 if outcome == "new":
                     new_rows += 1
                     if self.on_view:
                         self.on_view("view", row)
                 elif outcome == "changed" and self.on_view:
-                    self.on_view("view_changed", row)
+                    self.on_view("view_changed", {**row, "reaction_changed": row["reaction"] != old["reaction"]})
                 elif outcome == "same" and not full:
                     hit_known = True
                     break
@@ -399,6 +402,7 @@ class Collector:
         pause = float(self.cfg.get("backfill", {}).get("pause_s", 2.0))
         self.live_thumbs = self.live_thumbs and thumbs     # --no-thumbs covers the pinned merge below too
         items = await self.archive_items(peer)
+        self._ingest_stories(items, peer_id)
         if peer_id == self.owner_id:
             # active stories are in the archive too; pinned ones are not always — merge every page of both
             try:
@@ -497,25 +501,34 @@ async def _open(cfg):
     client = await tg.connect(cfg)
     con = db.connect()
     me = await client.get_me()
+    known = db.owner_id(con)
+    if known and known != me.id:
+        # the same refusal as in the service and at login: the rules, the queue and the people of one account
+        # must never pass to another
+        await client.disconnect()
+        raise SystemExit(f"this data folder belongs to account {known}, but the session is account {me.id} — nothing "
+                         "was read. Use a separate STORIES_HOME (and config) for the second account.")
     db.set_meta(con, "owner_id", me.id)
     db.set_meta(con, "owner_premium", int(bool(getattr(me, "premium", False))))
     db.upsert_peer(con, me.id, "self", " ".join(x for x in (me.first_name, me.last_name) if x), tg.username_of(me))
     return client, con, me
 
 
-def _rules_hook(api, con, cfg: dict):
+def rules_hook(con, cfg: dict, *, reread: bool = False):
     """Views found outside the service go through the rules engine exactly as in the service: the service
     sees no growth afterwards, so a pass that skipped the engine would swallow the events an active rule is
-    waiting for."""
+    waiting for. reread: the long-running service takes the current config file for every event."""
     from .rules import Engine
-    from .sender import Sender
-    engine, guard = Engine(con, cfg), Sender(api, con, cfg)
+    engine = Engine(con, cfg)
 
     def on_event(kind, row):
+        if reread:
+            try:
+                engine.cfg = config.load_config()
+            except SystemExit as exc:
+                log.warning("config not readable, the rules go on with the last good one: %s", exc)
         try:
             engine.on_event(kind, row)
-            if kind in ("view", "view_changed") and (row.get("hidden_from") or row.get("blocked")):
-                guard.on_hidden(row["user_id"])
         except Exception:  # noqa: BLE001
             log.exception("rules engine")
     return on_event
@@ -524,7 +537,7 @@ def _rules_hook(api, con, cfg: dict):
 async def sync(api, con, cfg: dict, owner_id: int) -> tuple[int, int]:
     """One pass outside the service: new stories, counters, viewer lists, final reads of the stories that
     expired → (active stories, new viewers)."""
-    col = Collector(api, con, cfg, owner_id, on_view=_rules_hook(api, con, cfg))
+    col = Collector(api, con, cfg, owner_id, on_view=rules_hook(con, cfg))
     await col.refresh_active()
     ids = col.active_ids()
     found = await col.poll_counters(ids)
@@ -537,7 +550,7 @@ async def refresh_story(api, con, cfg: dict, owner_id: int, story_id: int) -> in
     """Re-read one story of your own that is no longer active (a table asked for it): its counters, and its
     viewer list when the counter grew or the list was never read. A story missing from the database is fetched
     by id first. Returns new viewers."""
-    col = Collector(api, con, cfg, owner_id, on_view=_rules_hook(api, con, cfg))
+    col = Collector(api, con, cfg, owner_id, on_view=rules_hook(con, cfg))
     known = con.execute("SELECT 1 FROM stories WHERE peer_id=? AND story_id=?", (owner_id, story_id)).fetchone()
     if known is None:
         res = await api.by_id(SELF, [story_id])
@@ -576,7 +589,7 @@ async def run_backfill(cfg: dict, channel: str | None = None, limit: int | None 
     client, con, me = await _open(cfg)
     started = time.time()
     try:
-        col = Collector(tg.Api(client), con, cfg, me.id)
+        col = Collector(tg.Api(client), con, cfg, me.id, on_view=rules_hook(con, cfg))
         if channel:
             ent, peer_id = await col.channel_peer(channel)
             print(f"Importing stories of {getattr(ent, 'title', channel)}…")

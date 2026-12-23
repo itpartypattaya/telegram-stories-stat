@@ -135,6 +135,10 @@ The service sends reports to your chat with the agent:
 - a weekly summary, by default on Sunday at 20:00;
 - a monthly summary.
 
+The summaries name your viewers. If the agent's home chat is a group, everybody in it reads them: `install.py`
+and `stories.py doctor` show where the reports go and warn you. To keep them to yourself, set `notify.via:
+"saved"` (Saved Messages) or your own `notify.chat_id`.
+
 ### 7. Autoresponder
 
 The autoresponder sends a private message to a viewer or a notification to you. A rule sets which stories,
@@ -221,6 +225,10 @@ Procedure:
 The installer installs the Telethon and qrcode libraries, creates the database and the config file, and starts
 the service.
 
+If the last line is "NOT finished: …", something did not work, and the lines above tell what to do. On Debian 12+,
+Ubuntu 23.04+ and other systems that do not let `pip` change the system Python, the installer prints three ready
+commands: they give the service its own Python environment.
+
 To check the installation, run `install.py --check`.
 
 To get real tables from Hermes, set `platforms.telegram.extra.rich_messages: true` in `config.yaml`. Without
@@ -235,6 +243,12 @@ Other ways to install:
 - **Another agent.** Clone the repository, run the same scripts and give the file `SKILL.md` to the agent.
 
 The service runs from the folder where you ran `install.py`.
+
+### Update
+
+1. Get the new version: `hermes skills update telegram-stories` (or `git pull`, if you cloned the repository).
+2. Run `install.py` again. It keeps the config, the data, the login and the Python environment, and restarts the
+   service. Without this step the service continues to run the old code.
 
 ## Autoresponder
 
@@ -269,7 +283,8 @@ You do not write rules yourself. Tell the agent what you need. The agent makes t
    other captions.
 2. Tell the agent: *"Make a rule: send everyone who views the story with the marker #guide this message:
    '{first_name}, thank you for watching! Your guide: https://example.com/guide'"*. The service replaces
-   `{first_name}` with the first name of the viewer.
+   `{first_name}` with the first name of the viewer. For a contact, this is the name in your address book: "Ann
+   plumber" gets "Ann plumber, thank you for watching!". The preview shows ready texts.
 3. Read the preview of the rule. If it is correct, answer "yes".
 4. Post the series.
 
@@ -291,7 +306,7 @@ is 2 to 6 minutes. Each viewer gets the message one time.
 **Option for many viewers who are strangers.** In the last story, write: "Reply to this story and I will send
 you the guide". Tell the agent to make the rule for a reply, not for a view. The viewer writes to you first, so
 the limit is higher: 40 messages per day. Any reply starts the rule. The service does not read the text of the
-reply.
+reply. Replies that come while the service is off are lost: the service does not catch up on them.
 
 ### Example 2. A confirmation that a person saw your announcement
 
@@ -334,7 +349,8 @@ You want to know when each person opens the story. Each person gets a confirmati
 - **Thank you for a reaction.** Contacts who reacted with ❤ get a short "thank you".
 - **New viewers.** You get a notification about each new viewer. You decide if you write to the viewer.
 - **Warm-up.** The first rule adds the viewers of a teaser story to the segment "warm". After the main story,
-  the second rule writes only to this segment.
+  the second rule writes only to this segment. The viewer gets into the segment at once, so this also works for
+  a viewer who watches both stories in a row.
 - **Two text variants.** The service divides the recipients equally between two texts.
 - **Only the members of a group.** Make a group segment: `stories.py segment create vibe --kind chat --source
   @group` (or the group link, or its numeric ID). The rule writes only to the members of the group. The service
@@ -354,7 +370,8 @@ You want to know when each person opens the story. Each person gets a confirmati
    replied to the story; for a "reaction" rule — the people who reacted. The preview also tells how many people
    were left out, and why.
 4. Answer "yes". The rule starts to work exactly as the preview shows. After each change, the rule goes back
-   to test mode. A rule usually answers new views only. To write also to the people who already viewed the
+   to test mode. People whose message was canceled by a change, a pause or `stop`, or was skipped, can get it
+   after your new "yes". People who already got the message never get it again. A rule usually answers new views only. To write also to the people who already viewed the
    story, say so: *"…and to those who have already seen it"*.
 5. To see the result, tell the agent: *"Show rule 3"*. You see who got the message, who did not get it and
    why, and who answered. There are two kinds of answers:
@@ -362,7 +379,8 @@ You want to know when each person opens the story. Each person gets a confirmati
    - **wrote after it** — the person wrote to you in the next 7 days. Maybe about something else, so do not
      count it as the result of the rule.
 
-To stop all messages, tell the agent "stop" or run `stories.py stop`. To continue, run `stories.py start`.
+To stop all messages, tell the agent "stop" or run `stories.py stop`. To continue, run `stories.py start`. While
+the messages are stopped, you cannot turn on a rule with messages. Notifications to you continue.
 From your phone: Telegram → Settings → Devices → "Hermes Stories" → Terminate Session.
 
 ### Account protection
@@ -370,20 +388,29 @@ From your phone: Telegram → Settings → Devices → "Hermes Stories" → Term
 Rules cannot turn off this protection. You can change the numbers in the config.
 
 - By default, only your contacts get messages. To write to other people, permit it in the rule.
-- The service does not write to bots, deleted accounts and people who hid your stories or blocked you.
+- The service does not write to bots, deleted accounts and people whom you blocked or hid your stories from.
 - The service does not write to people with paid messages (Stars). The service never pays.
-- The service does not write to people in the `never_message` list.
+- The service does not write to people in the `never_message` list: IDs, usernames or `t.me` links. The list
+  still works after a person changes the username. `stories.py doctor` and the preview show the entries that
+  match nobody (for example, a typo).
 - People in the `only_when_named` list (your family, for example) get a message only from a rule that names
   them. A rule for all viewers or for a segment does not write to them.
 - A rule that names a person (*"write to @anna…"*) is your own choice: "you wrote to them today" and "one
   automatic message in 7 days" do not stop it. The limits and quiet hours still do.
-- For a group segment, the service checks the membership in the group right before each message.
+- For a group segment, the service checks the membership in the group right before each message. For other
+  segments, it checks that the person is still in the segment.
+- You can add people to a segment of your own without a new "yes" to the rule. If you delete a segment, its rules
+  pause.
+- If the `autoresponder` section or the time zone in the config has an error, no message goes out until you
+  correct it. The service tells you which setting is wrong.
+- A message that waited more than 24 hours, for example because the server was off, does not go out.
 - One person gets one message for each rule. One person gets not more than one automatic message in 7 days.
 - Limits per day: 40 messages to contacts, 40 to people who wrote to you, 10 to all other people. Limit per
   hour: 15 messages.
 - Quiet hours: from 22:00 to 09:00. Before each message, there is a random delay of 2–6 minutes.
 - If Telegram reports spam (`PEER_FLOOD`), the service stops all messages and sends you a notification.
-- If a person hides your stories or blocks you after an automatic message, the service stops the rule.
+- If Telegram refuses a message because the person blocked you, the service pauses the rule and tells you.
+  Telegram does not show who hid your stories.
 
 Rule format and ready recipes: [`references/rules.md`](skills/telegram-stories/references/rules.md).
 
@@ -495,15 +522,18 @@ How to see the data:
 
 - **Ask the agent.** The agent runs the correct table.
 - **Open the data in Excel or Google Sheets.** The command `stories.py export views|people|stories
-  [--period 90d]` saves a CSV file in the folder `exports/`. If your spreadsheet uses a decimal comma, set
+  [--period 90d]` saves a CSV file in the folder `exports/`. For `people`, the period selects who viewed something
+  in it; the groups and totals still use the full history. A name that looks like a formula gets an apostrophe in
+  front, so that Excel shows it as text. If your spreadsheet uses a decimal comma, set
   `tables.csv_delimiter: ";"` in the config.
 - **Open the database.** Use a SQLite program, for example DB Browser for SQLite or Datasette. Open the
   database read-only. The main tables: `stories` (with `link`, the direct link to each story), `views`, `people` (viewers), `people_history` (changes of
   names and usernames), `story_replies` (replies), `rules`, `deliveries` (sent messages).
 
 This is personal data of your viewers. It stays only on your computer. The service sends data only to Telegram
-and to your chat with the agent. The service does not keep the text of replies to stories, only the fact of a
-reply.
+and to your chat with the agent. The service receives incoming private messages to find the replies to stories, and
+before an automatic message it checks who wrote in this chat. It keeps the profile of the sender and the time and
+length of a reply to a story. It does not keep the text.
 
 To change the paths, use the variables `HERMES_HOME`, `STORIES_HOME` and `STORIES_CONFIG`.
 
@@ -514,14 +544,15 @@ The installer makes the file `~/.hermes/telegram-stories.json` from
 
 | Setting | What it sets |
 |---|---|
-| `timezone` | the time zone of the tables |
+| `timezone` | the time zone of the tables and quiet hours, for example `Europe/Berlin`. If it is empty, the current offset of the computer is used: in countries with summer time, the hours of the other season are then shown one hour off |
 | `locale` | the language of the table headers: `en` or `ru` |
 | `channels` | your channels with stories to count |
 | `notify` | where notifications go: `auto` (the agent's bot), `saved` (Saved Messages), `none` |
 | `digest` | the day and the time of the weekly summary |
 | `autoresponder` | on/off, limits, quiet hours, delay, the `never_message` and `only_when_named` lists |
 
-The service applies changes in the `autoresponder` section without a restart.
+The service applies changes in the `autoresponder` section without a restart. Write `true` and numbers without
+quotes: with `"true"` or an unknown setting, the service sends no messages and tells you why.
 
 ## Commands
 
@@ -545,9 +576,11 @@ The agent runs these commands. You can also run them in a terminal.
 ## Uninstall
 
 1. Run `install.py --uninstall`. This command stops and removes the service. To also delete the collected data,
-   add `--purge`.
+   add `--purge`: the database, previews, CSV files and dashboards. Files that you saved to another place or sent
+   to somebody stay.
 2. Terminate the session "Hermes Stories": Telegram → Settings → Devices.
 3. Remove the line `STORIES_SESSION_STRING` from the file `.env`.
+4. If you made a separate Python environment for the service, delete the folder `~/.hermes/telegram-stories-venv`.
 
 ## Security
 
@@ -568,7 +601,7 @@ This protection does not stop a malicious agent. In that case, these items prote
 - **Files:** the paths in the table above; a systemd user unit `~/.config/systemd/user/telegram-stories.service`;
   the file `.env` (one or three keys).
 - **Processes:** one permanent service; commands on request. `install.py` runs
-  `pip install --upgrade "telethon>=1.40,<2" "qrcode>=7,<9"` only when these packages are missing (`--no-deps`
+  `pip install --upgrade "telethon>=1.45,<2" "qrcode>=7,<9"` only when these packages are missing (`--no-deps`
   skips this step).
 - **Capabilities:** reads your stories, their viewers, reactions and replies. Sends private messages only by
   active rules and within the limits. Does not post, does not join chats, does not pay.

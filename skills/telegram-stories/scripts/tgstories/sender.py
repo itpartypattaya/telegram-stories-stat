@@ -4,33 +4,28 @@ from __future__ import annotations
 import json
 import logging
 
-from . import chats, config, db, rules
+from . import chats, config, db, rules, tg
 
 log = logging.getLogger("telegram-stories")
 
+HISTORY = 1000       # messages of a private chat read at most to see who wrote (100 per request, usually one)
 STOP_ALL = {"PeerFloodError"}                     # Telegram's anti-spam limit on this account
 SKIP = {
     "UserPrivacyRestrictedError": "privacy",
     "PrivacyPremiumRequiredError": "privacy_premium",
     "UserIsBlockedError": "blocked_by_user",
     "InputUserDeactivatedError": "deactivated",
-    "UserDeactivatedError": "deactivated",
-    "UserDeactivatedBanError": "deactivated",
     "PeerIdInvalidError": "peer_invalid",
     "UserBannedInChannelError": "account_restricted",
     "ChatWriteForbiddenError": "write_forbidden",
 }
 
 
-FATAL = {"AuthKeyUnregisteredError", "SessionRevokedError", "AuthKeyDuplicatedError", "UserDeactivatedBanError",
-         "SessionExpiredError"}
-
-
 def classify(exc) -> tuple[str, str]:
     """('fatal'|'stop'|'skip'|'retry'|'fail', reason)."""
     name = type(exc).__name__
     text = str(exc).upper()
-    if name in FATAL:
+    if name in tg.SESSION_GONE:
         return "fatal", name   # the session itself is gone — not this recipient's problem
     if name in STOP_ALL:
         return "stop", "peer_flood"
@@ -50,23 +45,22 @@ def caps_ok(con, cfg, spec, rule_id) -> str | None:
     ar = cfg.get("autoresponder", {})
     caps = ar.get("caps", {})
     scope = spec["scope"]
-    dm = "d.status='sent' AND d.reason IS NULL"   # notify/segment deliveries carry a reason
+    count = f"SELECT COUNT(*) FROM deliveries WHERE {rules.REACHED}"
+    since = " AND COALESCE(sent_at, created_at)>?"
     # the scope recorded at sending time — editing a rule's scope must not reset what was already sent
-    day = con.execute(f"SELECT COUNT(*) FROM deliveries d WHERE {dm} AND d.sent_at>? AND d.scope=?",
-                      (now - 86400, scope)).fetchone()[0]
+    day = con.execute(count + since + " AND scope=?", (now - 86400, scope)).fetchone()[0]
     if day >= int(caps.get(scope, 10)):
         return f"cap_{scope}_day"
-    hour = con.execute(f"SELECT COUNT(*) FROM deliveries d WHERE {dm} AND d.sent_at>?", (now - 3600,)).fetchone()[0]
+    hour = con.execute(count + since, (now - 3600,)).fetchone()[0]
     if hour >= int(caps.get("per_hour", 15)):
         return "cap_hour"
     lim = spec.get("limits") or {}
     if lim.get("per_day"):
-        n = con.execute("SELECT COUNT(*) FROM deliveries WHERE rule_id=? AND status='sent' AND sent_at>?",
-                        (rule_id, now - 86400)).fetchone()[0]
+        n = con.execute(count + since + " AND rule_id=?", (now - 86400, rule_id)).fetchone()[0]
         if n >= int(lim["per_day"]):
             return "rule_per_day"
     if lim.get("total"):
-        n = con.execute("SELECT COUNT(*) FROM deliveries WHERE rule_id=? AND status='sent'", (rule_id,)).fetchone()[0]
+        n = con.execute(count + " AND rule_id=?", (rule_id,)).fetchone()[0]
         if n >= int(lim["total"]):
             return "rule_total"
     return None
@@ -85,8 +79,13 @@ class Sender:
         self.notify = notify   # async callable(md)
 
     def halted(self) -> str | None:
-        if not config.load_config().get("autoresponder", {}).get("enabled"):   # re-read: the owner may have just
-            # switched it off in the file, and the running service must not need a restart for that
+        try:
+            cfg = config.load_config()   # re-read: the owner may have just switched it off in the file, and the
+        except SystemExit:               # running service must not need a restart for that
+            return "config"
+        if cfg["config_errors"]:
+            return "config"
+        if not cfg["autoresponder"]["enabled"]:
             return "disabled"
         if str(db.get_state(self.con, "kill_switch", "0")) == "1":
             return "kill_switch"
@@ -100,8 +99,11 @@ class Sender:
         if p and p["dialog_checked_at"] and db.now() - p["dialog_checked_at"] < 86400:
             return bool(p["has_dialog"])
         peer = await self.api.input_user(user_id, access_hash)
-        msgs = await self.api.client.get_messages(peer, limit=1, from_user=peer)
-        ok = bool(msgs)
+        ok = False
+        async for msg in self.api.client.iter_messages(peer, limit=HISTORY):
+            if not msg.out and getattr(msg, "action", None) is None:   # "joined Telegram" is not a message
+                ok = True
+                break
         self.con.execute("UPDATE people SET has_dialog=?, dialog_checked_at=? WHERE user_id=?",
                          (int(ok), db.now(), user_id))
         return ok
@@ -110,22 +112,53 @@ class Sender:
         hours = float(self.cfg.get("autoresponder", {}).get("skip_if_owner_wrote_hours", 24))
         if hours <= 0:
             return False
-        msgs = await self.api.client.get_messages(peer, limit=1, from_user="me")   # the owner's last message
-        if not msgs:
+        read = 0
+        async for msg in self.api.client.iter_messages(peer, limit=HISTORY):
+            if msg.date.timestamp() <= db.now() - hours * 3600:
+                return False
+            if msg.out:
+                return True
+            read += 1
+        return read >= HISTORY     # nothing but their fresh messages as far as we read: not a clear "no"
+
+    def _due(self, dm: bool) -> list:
+        """Due deliveries, direct messages apart from the rest: a queue that waits (a flood pause, an hourly
+        cap) must not stand in front of the notifications and segments."""
+        return self.con.execute(
+            "SELECT d.* FROM deliveries d LEFT JOIN rules r ON r.id=d.rule_id WHERE d.status='queued' AND d.due_at<=? "
+            "AND COALESCE(json_extract(r.spec,'$.action.type'),'')" + ("=" if dm else "<>") + "'dm' "
+            "ORDER BY d.due_at LIMIT 5", (db.now(),)).fetchall()
+
+    def _too_old(self, d, spec) -> bool:
+        """After a downtime: a message this long after the moment it was meant to go reads as surveillance. That
+        moment is after the rule's own delay and, when it falls into quiet hours, in the morning."""
+        ar = self.cfg.get("autoresponder", {})
+        max_age = float(ar.get("max_event_age_h", 24)) * 3600
+        if not max_age or not d["created_at"]:
             return False
-        return msgs[0].date.timestamp() > db.now() - hours * 3600
+        meant = d["created_at"] + int((spec.get("delay_s") or ar["delay_s"])[-1])
+        morning = rules._in_quiet(self.cfg, meant)
+        return db.now() - (morning.timestamp() if morning else meant) > max_age
 
     async def run_once(self) -> int:
-        """Process due deliveries. Owner notifications and segment updates always run; direct
-        messages only while the autoresponder is enabled, not stopped and not in a flood pause."""
+        """Process due deliveries. Owner notifications and segment updates always run; direct messages only
+        while the autoresponder is enabled, its settings are valid, it is not stopped and not in a flood pause."""
         sent = 0
         try:
             self.cfg = config.load_config()   # limits, quiet hours, never_message — always the current file
         except SystemExit as exc:
             log.warning("config not readable, nothing sent this round: %s", exc)
             return 0
-        due = self.con.execute("SELECT * FROM deliveries WHERE status='queued' AND due_at<=? ORDER BY due_at LIMIT 5",
-                               (db.now(),)).fetchall()
+        due, messages = self._due(dm=False), self._due(dm=True)
+        errors = "; ".join(self.cfg["config_errors"])
+        if errors and messages and errors != db.get_state(self.con, "config_alert"):
+            log.warning("automatic messages wait, the config is wrong: %s", errors)
+            db.set_state(self.con, "config_alert", errors)      # once per error, not every 15 seconds
+            await self._alert(f"⚠️ Automatic messages wait until the config is fixed: {errors}")
+        elif not errors and db.get_state(self.con, "config_alert"):
+            db.set_state(self.con, "config_alert", "")
+        if self.halted() not in ("breaker", "config"):
+            due += messages
         for d in due:
             rule = self.con.execute("SELECT * FROM rules WHERE id=?", (d["rule_id"],)).fetchone()
             if rule is None or rule["status"] != "active":
@@ -151,26 +184,28 @@ class Sender:
                                      (db.now() + 600, d["rule_id"], d["user_id"]))
                 continue
             if action["type"] == "segment":
-                # a rule may fill a segment nobody created by hand; without its row the segment would look
-                # empty to the rule that targets it, and that rule would quietly match no one
-                self.con.execute("INSERT OR IGNORE INTO segments(name,kind,created_at) VALUES(?,'static',?)",
-                                 (action["segment"], db.now()))
-                self.con.execute("INSERT OR IGNORE INTO segment_members(segment,user_id,added_at) VALUES(?,?,?)",
-                                 (action["segment"], d["user_id"], db.now()))
+                rules.add_to_segment(self.con, action["segment"], d["user_id"])   # queued by an older version
                 self._mark(d, "sent", "segment")
                 continue
             halted = self.halted()
-            if halted == "breaker":
+            if halted in ("breaker", "config"):
                 continue
             if halted:
                 self._mark(d, "skipped", "stopped" if halted == "kill_switch" else "autoresponder_disabled")
+                continue
+            if self._too_old(d, spec):
+                self._mark(d, "skipped", "too_old")
                 continue
             quiet = rules._in_quiet(self.cfg, db.now())
             if quiet is not None:
                 self.con.execute("UPDATE deliveries SET due_at=? WHERE rule_id=? AND user_id=?",
                                  (int(quiet.timestamp()), d["rule_id"], d["user_id"]))
                 continue
-            cap = caps_ok(self.con, self.cfg, spec, rule["id"])
+            try:
+                cap = caps_ok(self.con, self.cfg, spec, rule["id"])
+            except (TypeError, ValueError) as exc:     # limits saved before they were checked
+                self._pause(rule["id"], f"the limits of the rule are not numbers ({exc}) — fix it with `rule update`")
+                continue
             if cap:
                 # caps reset with time: try again in an hour, give up after a day
                 if db.now() - (d["created_at"] or 0) > 86400:
@@ -208,6 +243,11 @@ class Sender:
                     if reason:
                         self._mark(d, "skipped", reason)
                         continue
+                # the owner may have taken this person out of the segment, or deleted it, since the view
+                if spec["audience"]["mode"] == "segment" and \
+                        d["user_id"] not in rules.segment_members(self.con, spec["audience"]["segment"]):
+                    self._mark(d, "skipped", "not_in_segment")
+                    continue
                 variants = action["variants"]
                 text = render(variants[(d["variant"] or 0) % len(variants)], person)
                 # the network checks above took time: claim the message only now, after re-checking in
@@ -248,6 +288,14 @@ class Sender:
                                      "user_id=? AND status IN ('queued','sending')",
                                      (db.now() + max(wait, 60), d["rule_id"], d["user_id"]))
                     break
+                if reason == "blocked_by_user":
+                    # final for this person: the rule, confirmed again, must not run into them again
+                    self._mark(d, "failed", reason)
+                    why = f"{render('{first_name}', person) or 'a recipient'} (id {d['user_id']}) has blocked you"
+                    self._pause(rule["id"], why)
+                    await self._alert(f"⏸ Rule {rule['id']} «{spec['name']}» paused: {why}. To go on, look at the "
+                                      "preview and confirm the rule again.")
+                    continue
                 if verdict == "skip":
                     self._mark(d, "skipped", reason)
                     continue
@@ -268,11 +316,11 @@ class Sender:
                 self.con.execute("ROLLBACK")
                 return False
             cur = self.con.execute(
-                "UPDATE deliveries SET status='sending', attempts=attempts+1, scope=(SELECT json_extract(r.spec,"
+                "UPDATE deliveries SET status='sending', attempts=attempts+1, sent_at=?, scope=(SELECT json_extract(r.spec,"
                 "'$.scope') FROM rules r WHERE r.id=deliveries.rule_id) WHERE rule_id=? AND user_id=? "
                 "AND status='queued' AND EXISTS (SELECT 1 FROM rules r WHERE r.id=deliveries.rule_id "
                 "AND r.status='active' AND (deliveries.rule_digest IS NULL OR r.digest=deliveries.rule_digest))",
-                (d["rule_id"], d["user_id"]))
+                (db.now(), d["rule_id"], d["user_id"]))
             self.con.execute("COMMIT")
             return cur.rowcount == 1
         except Exception:
@@ -327,13 +375,6 @@ class Sender:
         nick = f" {nick_cell(p, self.cfg)}" if p.get("username") else ""
         return await self._alert(f"{icon} {name_cell(p, self.cfg)}{nick} · {i18n.t(self.cfg, 'story')} "
                                  f"{d['story_id']}, {when} · {i18n.t(self.cfg, 'rule')} «{spec['name']}»")
-
-    def on_hidden(self, user_id: int) -> None:
-        """A viewer hid our stories or blocked us after an automatic message → pause that rule."""
-        rows = self.con.execute("SELECT DISTINCT rule_id FROM deliveries WHERE user_id=? AND status='sent' AND "
-                                "sent_at>?", (user_id, db.now() - 14 * 86400)).fetchall()
-        for (rule_id,) in rows:
-            self._pause(rule_id, f"a recipient hid your stories or blocked you (user {user_id})")
 
     def on_reply(self, user_id: int, reply_to: int | None = None) -> str | None:
         """Link an incoming private message to an automatic message. A reply to that very message is 'direct'.

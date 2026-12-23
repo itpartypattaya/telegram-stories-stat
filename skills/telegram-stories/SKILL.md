@@ -15,8 +15,10 @@ tags: [telegram, stories, analytics, telethon, autoresponder]
 Collects who viewed the owner's Telegram stories and when (every minute while a rule is active, hourly
 otherwise, plus the whole history Telegram still keeps), answers with ready statistics tables, and can send opt-in automatic messages to
 viewers by rules. A background service does the collecting and sending; it never calls a language model.
-It does not post stories, does not read anyone's chats and cannot show who viewed a channel's stories
-(Telegram does not reveal that to anyone).
+It does not post stories and cannot show who viewed a channel's stories (Telegram does not reveal that to
+anyone). Private chats: it receives incoming private messages to count replies to stories, and before an
+automatic message it looks who wrote in that chat last; it stores the sender's profile and the fact, time and
+length of a reply to a story, never the text.
 
 ## When to Use
 
@@ -33,7 +35,9 @@ It does not post stories, does not read anyone's chats and cannot show who viewe
   installs Telethon and qrcode, creates the database and config, shows a QR code to scan with the phone
   (separate Telegram session "Hermes Stories"), starts the service and offers the history import.
   Check with `install.py --check`. If you are asked to set it up, give the owner that command; do not run
-  the login yourself.
+  the login yourself. After every update of the skill run `install.py` again: the service keeps running the
+  old code until it is restarted. A last line `NOT finished: …` (exit code 1) means just that — pass the
+  printed commands on to the owner.
 - Without Telegram Premium, viewer lists vanish 24 h after a story expires — only live collection works.
 - Tables render as real tables in Telegram when Hermes has
   `platforms.telegram.extra.rich_messages: true`; otherwise they arrive as bullet groups.
@@ -57,7 +61,7 @@ interpreter that has Telethon.
 | Compare stories | `table compare 219 220 221` |
 | Channel stories | `table channel --peer @channel` |
 | Pulse / digest text | `report pulse last` · `report digest --period 7d` |
-| Full CSV | `export views --period 90d` · `export people` · `export stories` |
+| Full CSV | `export views --period 90d` · `export people --period 90d` (who viewed something in that time) · `export stories` |
 | Dashboard: one HTML page, charts, viewer lists | `dashboard` · `dashboard --period 1y` (tab open first) |
 | Dashboard to show others: no viewer data in the file | `dashboard --anonymized` |
 | Fresh data now | `sync` (tables and the dashboard do it themselves when the data is old) |
@@ -98,16 +102,21 @@ the end of a series, "reply to get it", "tell me when @someone opens it", warm-u
    static list for that: it does not follow people who join or leave, and only a chat segment is checked
    with Telegram again right before each message.
 2. `rule create --json '…'` — the rule starts in shadow mode (records who would get it, sends nothing).
-3. `rule preview N` and show the owner the preview **verbatim**, including the text, the scope, the limits
-   and the "would send to" count.
+3. `rule preview N` and show the owner the preview **verbatim**, including the text, the scope, the limits,
+   the "would send to" count, the ready texts with names and every NOTE. `already_handled` are people this rule
+   has written to (or tried to): they never get a second message.
 4. Only after the owner's explicit yes to that preview: `rule activate N --confirm <digest from preview>`.
-   Any edit (`rule update`) puts the rule back in shadow — preview and ask again.
+   Any edit (`rule update`) puts the rule back in shadow — preview and ask again. People whose message was
+   cancelled (edit, pause, `stop`) or skipped are open again after the new confirmation, not before.
    "Write to whoever already viewed it" → `"include_seen": true` with `stories: {mode: ids}`: on activation the
    people who already viewed (reacted, replied) are queued as well. Without it only new events count, and the
    preview says how many people that leaves out.
 5. Direct messages also need `autoresponder.enabled: true` in the config. Change it only when the owner
    explicitly asks; never on your own initiative.
-6. "Stop", "turn it off", "enough" → `stories.py stop` immediately, then confirm.
+6. "Stop", "turn it off", "enough" → `stories.py stop` immediately, then confirm. While stopped, a message rule
+   cannot be activated: `start` first, only when the owner asks.
+7. A refused spec names the wrong field: fix that field, do not drop it. `doctor` and `status` name config
+   errors; until they are fixed no automatic message goes out.
 
 **Login.** Never ask for the login code or the cloud password in chat. The owner runs
 `stories.py login` in a terminal (QR by default, `--with-code` for phone + code); you only tell them the
@@ -127,7 +136,10 @@ command.
   as an idea to test.
 - "Who" icons: 👥 mutual contact, 📇 contact, ⭐ close friend, · not a contact. Usernames are links; people
   without a username appear by name only (bots cannot link to a user by id).
-- Names of the owner's contacts come as saved in the owner's address book.
+- Names of the owner's contacts come as saved in the owner's address book — `{first_name}` in a message too. The
+  preview shows ready texts: point the owner to a name like "Ann plumber".
+- Reports name viewers. If `doctor` warns that they go to a group or a channel, tell the owner.
+- Replies to stories that arrive while the service is off are not caught up: no count, no rule.
 - A story id is per account; `last` and `-N` are relative to the newest story.
 - `rule activate` fails if the digest does not match — that is the point: re-preview, re-ask.
 - The service is the only writer of automatic messages; do not send them with other tools.

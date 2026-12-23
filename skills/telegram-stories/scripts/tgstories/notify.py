@@ -42,6 +42,17 @@ def mode(cfg: dict) -> str:
     return "bot" if token and chat else "saved"
 
 
+def destination(cfg: dict) -> tuple[str, bool]:
+    """Where the reports go, and whether other people can read them there."""
+    m = mode(cfg)
+    if m != "bot":
+        return {"saved": "Saved Messages", "none": "nowhere (notify.via = none)"}.get(m, m), False
+    _, chat, thread = _target(cfg)
+    own = chat.isdigit()       # groups and channels have negative ids or an @username
+    return (f"the bot → {'your private chat' if own else 'the group or channel'} {chat or '(no chat id)'}"
+            + (f", topic {thread}" if thread else "")), bool(chat) and not own
+
+
 def to_plain(md: str) -> str:
     """Readable plain-text fallback for a Markdown message with tables."""
     out = []

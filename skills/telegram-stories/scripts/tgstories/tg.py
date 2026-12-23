@@ -20,6 +20,9 @@ DEVICE_MODEL = "Hermes Stories"
 # Telegram sent objects of layer 229 to this skill on 06.10.2026; Telethon 1.44 (layer 227) could not read them,
 # lost the connection and the service restarted. Telethon 1.45 has them.
 MIN_LAYER = 229
+# The session or the account itself is gone: no request works any more, a restart would not help.
+SESSION_GONE = {"AuthKeyUnregisteredError", "SessionRevokedError", "AuthKeyDuplicatedError", "SessionExpiredError",
+                "UserDeactivatedError", "UserDeactivatedBanError"}
 
 _RAW_BYTES = re.compile(r"Remaining bytes: .*")
 
@@ -227,6 +230,8 @@ def view_item(v, peer_id: int, story_id: int) -> tuple[str, dict] | None:
             "peer_id": peer_id, "story_id": story_id, "user_id": int(v.user_id),
             "viewed_at": _ts(v.date),
             "reaction": reaction_str(getattr(v, "reaction", None)),
+            # both are the owner's own actions: they blocked this viewer, or closed their stories to them. That a
+            # viewer blocked the owner is known only from a refused message (UserIsBlockedError)
             "blocked": int(bool(getattr(v, "blocked", False))),
             "hidden_from": int(bool(getattr(v, "blocked_my_stories_from", False))),
         }

@@ -13,17 +13,22 @@
   },
   "pulse": {"enabled": true, "after_hours": 2, "baseline_stories": 20},
   "digest": {"enabled": true, "weekday": 6, "time": "20:00", "monthly_day": 1},
-  "tables": {"max_rows": 150, "name_links": "never", "nick_links": "link"},
+  "tables": {"max_rows": 150, "name_links": "never", "nick_links": "link", "csv_delimiter": ","},
   "autoresponder": {
     "_enabled": "Global switch. While false, rules can be created and run in shadow mode, but nothing is sent.",
     "enabled": false,
     "default_scope": "contacts",
     "caps": {"contacts": 40, "dialog": 40, "all": 10, "per_hour": 15},
     "delay_s": [120, 360],
+    "min_delay_s": 30,
     "quiet_hours": ["22:00", "09:00"],
     "cooldown_days": 7,
     "skip_if_owner_wrote_hours": 24,
-    "_never_message": "User ids or @usernames that must never get an automatic message.",
-    "never_message": []
+    "_max_event_age_h": "A view or reply found later than this (after a downtime), and a message queued longer than this, sends nothing; 0 = no limit.",
+    "max_event_age_h": 24,
+    "_never_message": "User ids, @usernames or t.me links of people who must never get an automatic message.",
+    "never_message": [],
+    "_only_when_named": "The same for people (family…) who get one only from a rule that names them.",
+    "only_when_named": []
   }
 }

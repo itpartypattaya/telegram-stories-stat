@@ -104,7 +104,8 @@ def freshen(cfg, run=None, target: tuple | None = None) -> bool:
         from datetime import datetime
         last = pace.data_time(con, target)
         when = datetime.fromtimestamp(last).strftime("%d.%m %H:%M") if last else "never"
-        print(f"note: could not refresh from Telegram ({type(exc).__name__}); data as of {when}", file=sys.stderr)
+        why = str(exc) if isinstance(exc, SystemExit) else type(exc).__name__
+        print(f"note: could not refresh from Telegram ({why}); data as of {when}", file=sys.stderr)
         return False
 
 
@@ -169,8 +170,12 @@ def cmd_switch(args, cfg) -> int:
     con = db.connect(create=False)
     if args.cmd == "stop":
         db.set_state(con, "kill_switch", 1)
-        n = con.execute("UPDATE deliveries SET status='skipped', reason='stopped' WHERE status='queued'").rowcount
-        print(f"Autoresponder stopped. {n} queued message(s) cancelled. `stories.py start` resumes.")
+        # notifications to the owner and segments write to nobody: they go on
+        n = con.execute("UPDATE deliveries SET status='skipped', reason='stopped' WHERE status='queued' AND rule_id IN "
+                        "(SELECT id FROM rules WHERE json_extract(spec,'$.action.type')='dm')").rowcount
+        print(f"Autoresponder stopped. {n} queued message(s) cancelled. `stories.py start` resumes."
+              + (" The people of the cancelled messages are skipped until their rule is confirmed again "
+                 "(`rule pause`, `rule preview`, `rule activate`)." if n else ""))
     elif args.cmd == "start":
         db.set_state(con, "kill_switch", 0)
         db.set_state(con, "breaker_until", 0)
@@ -270,7 +275,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     ex = sub.add_parser("export", help="CSV export")
     ex.add_argument("what", choices=["views", "stories", "people"])
-    ex.add_argument("--period", default="all")
+    ex.add_argument("--period", default="all", help="e.g. 90d; people: who viewed something in that time (their "
+                                                    "groups and totals are still over the whole history)")
     ex.set_defaults(func=cmd_export)
 
     ds = sub.add_parser("dashboard", help="one-file HTML dashboard (charts, tables, viewer lists)")

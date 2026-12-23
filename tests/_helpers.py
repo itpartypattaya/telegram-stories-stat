@@ -127,5 +127,40 @@ class FakeApi:
         return SimpleNamespace(stories=[self.stories[i][0] for i in ids if i in self.stories], users=self.users)
 
 
+class PrivateChat:
+    """The client of one private chat, answering like Telethon 1.x: history newest first, up to 100 messages a
+    request. `from_user` is where the trap is — Telegram ignores it in a private chat, so Telethon drops the other
+    side's messages from what the request returned, and stops when a whole request was dropped.
+    history: (out, age in seconds) or (out, age, action), newest first."""
+
+    def __init__(self, history=()):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).timestamp()
+        self.history = [make("Message", id=len(history) + 5000 - i, out=m[0], action=(m[2:] or [None])[0],
+                             date=datetime.fromtimestamp(now - m[1], timezone.utc)) for i, m in enumerate(history)]
+        self.sent, self.requests = [], 0
+
+    async def iter_messages(self, peer, limit=None, from_user=None):
+        rest, left = list(self.history), limit
+        while rest and left > 0:
+            size = min(left, 100)
+            chunk, rest = rest[:size], rest[size:]
+            self.requests += 1
+            if from_user is not None:
+                chunk = [m for m in chunk if m.out == (from_user == "me")]
+            if not chunk:
+                return
+            for m in chunk:
+                left -= 1
+                yield m
+
+    async def get_messages(self, peer, limit=1, from_user=None):
+        return [m async for m in self.iter_messages(peer, limit=limit, from_user=from_user)]
+
+    async def send_message(self, peer, text, **kw):
+        self.sent.append((peer.user_id, text))
+        return SimpleNamespace(id=len(self.sent))
+
+
 async def no_sleep(_):
     return None
