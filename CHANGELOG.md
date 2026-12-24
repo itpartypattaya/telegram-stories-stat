@@ -4,7 +4,7 @@
 
 All notable changes of the skill. Versions follow `plugin.json` and `SKILL.md`. Newest first.
 
-## Unreleased
+## 1.7.0 — 2026-12-24
 
 Findings of three independent reviews of 1.6.0.
 
