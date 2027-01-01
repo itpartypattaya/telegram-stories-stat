@@ -369,6 +369,12 @@ def _in_quiet(cfg, ts: int) -> datetime | None:
     return None
 
 
+def expired(cfg, spec) -> bool:
+    """The last day of the rule (`valid_until`) is over."""
+    day = spec.get("valid_until")
+    return bool(day) and datetime.fromtimestamp(db.now(), config.get_tz(cfg)).strftime("%Y-%m-%d") > str(day)[:10]
+
+
 def delay_range(cfg, spec) -> tuple[int, int]:
     """The delay of a rule in seconds, never shorter than min_delay_s."""
     ar = cfg.get("autoresponder", {})
@@ -453,8 +459,7 @@ class Engine:
         if rule["status"] == "active" and rule["activated_at"] and at and at < rule["activated_at"]:
             return 0
         spec = json.loads(rule["spec"])
-        if spec.get("valid_until") and \
-                datetime.now(config.get_tz(self.cfg)).strftime("%Y-%m-%d") > str(spec["valid_until"])[:10]:
+        if expired(self.cfg, spec):
             return 0
         want = spec["trigger"]
         # a viewer who reacted at once arrives as a "view" with a reaction
@@ -469,6 +474,9 @@ class Engine:
         if exists:
             return 0
         reason = precheck(self.con, self.cfg, spec, row["user_id"])
+        if not reason and rule["status"] == "active" and spec["action"]["type"] == "dm" and \
+                str(db.get_state(self.con, "kill_switch", "0")) == "1":
+            reason = "stopped"       # queued, it would go out after `start`, about a view from the stop
         status = "shadow" if rule["status"] == "shadow" else ("skipped" if reason else "queued")
         add_delivery(self.con, self.cfg, rule, spec, row["user_id"], row["peer_id"], row["story_id"], status, reason)
         return 1
@@ -652,6 +660,9 @@ def _summary(con, cfg, rule) -> str:
         lines.append("  action: notify you (no message to the viewer)")
     else:
         lines.append(f"  action: add to segment {ac['segment']!r}")
+    if spec.get("valid_until"):
+        lines.append(f"  valid until: {spec['valid_until']}"
+                     + (" — that day is over, the rule does nothing" if expired(cfg, spec) else ", that day included"))
     lim = spec.get("limits") or {}
     ar = cfg.get("autoresponder", {})
     timing = f"delay {spec.get('delay_s') or ar.get('delay_s')} s; quiet hours {ar.get('quiet_hours')}"
@@ -854,7 +865,11 @@ def cli(cfg, args) -> int:
         if args.confirm != rule["digest"]:
             raise SystemExit("confirmation does not match the current rule — run `rule preview` again and show "
                              "the owner what will be sent")
-        kind = json.loads(rule["spec"])["action"]["type"]
+        spec = json.loads(rule["spec"])
+        if expired(cfg, spec):
+            raise SystemExit(f"the rule was valid until {spec['valid_until']} and that day is over — set a new date with "
+                             f"`rule update {args.id}`")
+        kind = spec["action"]["type"]
         if kind == "dm":
             if cfg.get("config_errors"):
                 raise SystemExit("nothing can be sent until the config is fixed — " + "; ".join(cfg["config_errors"]))

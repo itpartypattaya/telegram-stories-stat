@@ -59,7 +59,7 @@ class FakeApi:
         return SimpleNamespace(user_id=user_id)
 
     async def fresh_user(self, peer):
-        return None
+        return {"user_id": peer.user_id}
 
 
 def setup(home):

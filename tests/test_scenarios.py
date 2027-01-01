@@ -103,7 +103,7 @@ class Scenarios(unittest.TestCase):
                     return SimpleNamespace(user_id=user_id)
 
                 async def fresh_user(self, peer):
-                    return None
+                    return {"user_id": peer.user_id}
 
             asyncio.run(sender.Sender(Api(), con, cfg).run_once())
             self.assertEqual(sorted(u for u, _ in sent), [10, 30])
