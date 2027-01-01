@@ -12,7 +12,6 @@ HISTORY = 1000       # messages of a private chat read at most to see who wrote 
 STOP_ALL = {"PeerFloodError"}                     # Telegram's anti-spam limit on this account
 SKIP = {
     "UserPrivacyRestrictedError": "privacy",
-    "PrivacyPremiumRequiredError": "privacy_premium",
     "UserIsBlockedError": "blocked_by_user",
     "InputUserDeactivatedError": "deactivated",
     "PeerIdInvalidError": "peer_invalid",
@@ -31,6 +30,8 @@ def classify(exc) -> tuple[str, str]:
         return "stop", "peer_flood"
     if "ALLOW_PAYMENT_REQUIRED" in text or "PAYMENT_REQUIRED" in text:
         return "skip", "paid_messages"
+    if "PRIVACY_PREMIUM_REQUIRED" in text:        # Telethon has no class for it: a bare ForbiddenError
+        return "skip", "privacy_premium"
     if name in SKIP:
         return "skip", SKIP[name]
     if name == "FloodWaitError":
@@ -38,6 +39,14 @@ def classify(exc) -> tuple[str, str]:
     if name in ("TimeoutError", "ConnectionError", "ServerError", "RpcCallFailError"):
         return "retry", name
     return "fail", name
+
+
+def refused(exc) -> bool:
+    """Telegram answered that it did not take the message. After any other error the message may have arrived: a
+    lost connection, a 5xx answer (Telethon repeats the request, then raises a bare ValueError), our own failure."""
+    code = getattr(exc, "code", None)
+    return classify(exc)[0] in ("stop", "skip") or type(exc).__name__ == "FloodWaitError" or \
+        (isinstance(code, int) and 300 <= code < 500)
 
 
 def caps_ok(con, cfg, spec, rule_id) -> str | None:
@@ -192,13 +201,13 @@ class Sender:
             if halted:
                 self._mark(d, "skipped", "stopped" if halted == "kill_switch" else "autoresponder_disabled")
                 continue
+            if rules.expired(self.cfg, spec):      # held over the last night by quiet hours or a cap
+                self._mark(d, "skipped", "expired")
+                continue
             if self._too_old(d, spec):
                 self._mark(d, "skipped", "too_old")
                 continue
-            quiet = rules._in_quiet(self.cfg, db.now())
-            if quiet is not None:
-                self.con.execute("UPDATE deliveries SET due_at=? WHERE rule_id=? AND user_id=?",
-                                 (int(quiet.timestamp()), d["rule_id"], d["user_id"]))
+            if self._waits_for_morning(d):
                 continue
             try:
                 cap = caps_ok(self.con, self.cfg, spec, rule["id"])
@@ -235,13 +244,15 @@ class Sender:
                 # a fresh profile right before writing: contact status and the Stars price can change, and a
                 # stored "min" profile may not know them at all
                 fresh = await self.api.fresh_user(peer)
-                if fresh is not None:
-                    db.upsert_person(self.con, fresh)
-                    person = self.con.execute("SELECT * FROM people WHERE user_id=?", (d["user_id"],)).fetchone()
-                    reason = rules.precheck(self.con, self.cfg, spec, d["user_id"])
-                    if reason:
-                        self._mark(d, "skipped", reason)
-                        continue
+                if fresh is None:       # no clear answer — no message
+                    self._mark(d, "skipped", "profile_unverified")
+                    continue
+                db.upsert_person(self.con, fresh)
+                person = self.con.execute("SELECT * FROM people WHERE user_id=?", (d["user_id"],)).fetchone()
+                reason = rules.precheck(self.con, self.cfg, spec, d["user_id"])
+                if reason:
+                    self._mark(d, "skipped", reason)
+                    continue
                 # the owner may have taken this person out of the segment, or deleted it, since the view
                 if spec["audience"]["mode"] == "segment" and \
                         d["user_id"] not in rules.segment_members(self.con, spec["audience"]["segment"]):
@@ -249,6 +260,8 @@ class Sender:
                     continue
                 variants = action["variants"]
                 text = render(variants[(d["variant"] or 0) % len(variants)], person)
+                if self._waits_for_morning(d):      # the checks above can wait out a flood pause of many minutes
+                    continue
                 # the network checks above took time: claim the message only now, after re-checking in
                 # one write transaction everything `stop` / `rule update` / `rule pause` could have changed
                 if not self._claim(d):
@@ -272,11 +285,10 @@ class Sender:
                     await self._alert(f"⛔ Autoresponder stopped: Telegram reported {reason} (anti-spam limit on "
                                       "the account). Nothing more will be sent until `stories.py start`.")
                     break
-                if verdict == "retry" and claimed and type(exc).__name__ != "FloodWaitError":
-                    # a timeout or a dropped connection after the request left: it may have been delivered.
-                    # Never risk a second copy to a real person — record it and move on.
-                    self._mark(d, "failed", f"uncertain: {reason}")
-                    continue
+                if claimed and not refused(exc):
+                    # the request left and no refusal came back: it may have been delivered. Never risk a second
+                    # copy to a real person: recorded as failed, counted for the cooldown and the limits
+                    verdict, reason = "fail", f"uncertain: {type(exc).__name__}"
                 if verdict == "retry":
                     wait = int(getattr(exc, "seconds", 60) or 60)
                     if wait > 300:
@@ -303,8 +315,20 @@ class Sender:
                                          "AND status IN ('sent','failed') ORDER BY COALESCE(sent_at, created_at) DESC "
                                          "LIMIT 3) WHERE status='failed'", (d["rule_id"],)).fetchone()[0]
                 if fails >= 3:
-                    self._pause(rule["id"], f"3 failures in a row ({reason})")
+                    why = f"3 failures in a row ({reason})"
+                    self._pause(rule["id"], why)
+                    await self._alert(f"⏸ Rule {rule['id']} «{spec['name']}» paused: {why}. Its queue is cancelled. To go "
+                                      "on, look at the preview and confirm the rule again.")
         return sent
+
+    def _waits_for_morning(self, d) -> bool:
+        """Quiet hours now: the message moves to their end."""
+        quiet = rules._in_quiet(self.cfg, db.now())
+        if quiet is None:
+            return False
+        self.con.execute("UPDATE deliveries SET due_at=? WHERE rule_id=? AND user_id=?",
+                         (int(quiet.timestamp()), d["rule_id"], d["user_id"]))
+        return True
 
     def _claim(self, d) -> bool:
         """queued → sending, atomically, only if nothing stopped it meanwhile. A crash after this point

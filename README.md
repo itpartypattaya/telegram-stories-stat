@@ -551,7 +551,7 @@ The installer makes the file `~/.hermes/telegram-stories.json` from
 | `digest` | the day and the time of the weekly summary |
 | `autoresponder` | on/off, limits, quiet hours, delay, the `never_message` and `only_when_named` lists |
 
-The service applies changes in the `autoresponder` section without a restart. Write `true` and numbers without
+The service applies changes in the `autoresponder` and `notify` sections without a restart. Write `true` and numbers without
 quotes: with `"true"` or an unknown setting, the service sends no messages and tells you why.
 
 ## Commands

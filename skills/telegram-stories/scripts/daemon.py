@@ -115,7 +115,14 @@ async def main() -> int:
     api = tg.Api(client)
 
     async def alert(md: str) -> bool:
-        return await notify.send_async(cfg, md, client)
+        # where the names of the viewers go is read anew every time: after the owner moved the reports out of a
+        # group, not one more may go there. A file that cannot be read says nothing about it: not sent, tried again
+        try:
+            current = config.load_config()
+        except SystemExit as exc:
+            log.warning("config not readable, a notification waits: %s", exc)
+            return False
+        return await notify.send_async(current, md, client)
 
     sender = Sender(api, con, cfg, notify=alert)
     stuck = sender.recover_interrupted()
@@ -232,9 +239,9 @@ async def main() -> int:
             if name in tg.SESSION_GONE:
                 log.error("the stories session is gone (%s) — log in again with `stories.py login`", name)
                 try:
-                    notify.send_bot(cfg, f"⛔ telegram-stories: Telegram ended the session ({name}). "
+                    notify.send_bot(config.load_config(), f"⛔ telegram-stories: Telegram ended the session ({name}). "
                                          "Run `stories.py login` to resume collecting.")
-                except Exception:  # noqa: BLE001
+                except (Exception, SystemExit):  # noqa: BLE001 — the exit code matters more
                     pass
                 code = EXIT_SESSION_GONE
             else:

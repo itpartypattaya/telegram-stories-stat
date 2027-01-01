@@ -4,6 +4,31 @@
 
 All notable changes of the skill. Versions follow `plugin.json` and `SKILL.md`. Newest first.
 
+## Unreleased
+
+Findings of a review of 1.7.0.
+
+### Fixed
+
+- **A rule writes to nobody after its last day (`valid_until`).** With `include_seen` an expired rule could be
+  activated and wrote to everyone who had viewed; a message held over the night went out the next morning. Now the
+  activation is refused, a waiting message is dropped, and the preview names the day.
+- **Every unclear send counts for the limits and the 7-day cooldown.** Only four error names did. A reset connection
+  and repeated server errors of Telegram (Telethon turns them into a `ValueError`) did not, and another rule could
+  write to the same person the same day.
+- **Notifications and reports follow `notify` in the config without a restart.** After the owner moved them out of a
+  group, as `doctor` advises, the running service went on sending the names of the viewers there.
+- **People who accept messages from Premium accounts only are skipped.** They counted as failures, and three in a row
+  paused the rule. A pause after three failures is now reported to the owner.
+- **A view that happened during `stop` gets no message after `start`.**
+- No message without the recipient's fresh profile (`profile_unverified`). Quiet hours are checked again right before
+  the message: a flood pause could carry it into the night.
+
+### Tests
+
+- The layer over Telethon runs on Telethon's own types and errors in CI. Six guards of the sender got tests: quiet
+  hours at sending time, the hourly cap, `per_day`, `total`, the anti-spam stop, the pause after three failures.
+
 ## 1.7.0 — 2026-12-24
 
 Findings of three independent reviews of 1.6.0.

@@ -62,7 +62,7 @@ class FakeSendApi:
         return SimpleNamespace(user_id=user_id)
 
     async def fresh_user(self, peer):
-        return self.fresh
+        return self.fresh or {"user_id": peer.user_id}      # Telegram answers with a profile; here nothing new in it
 
 
 def queue(con, rid, uid=10, digest=None):

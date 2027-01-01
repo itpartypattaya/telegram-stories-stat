@@ -26,7 +26,7 @@
 | `action.type` | `dm` (+ `text` or `variants: [...]` for an A/B split by user id) · `notify` (tell the owner, write to nobody) · `segment` (+ `segment`: add the person to a static segment) |
 | `limits` | `per_day`, `total` for this rule |
 | `delay_s` | exactly two numbers, the random delay range before sending (minimum 30 s); default from the config |
-| `valid_until` | `YYYY-MM-DD`, only this form; the rule stops matching after that day |
+| `valid_until` | `YYYY-MM-DD`, only this form, that day included. After it the rule cannot be activated, and a message still waiting in the queue (quiet hours, a limit) is dropped as `expired`; a notification to the owner about that day still comes. The preview names the day |
 | `include_seen` | `true` (needs `stories.mode: ids`): on activation, also the people who already viewed / reacted / replied get the message — queued right away and sent through every guard below. Without it only events after the activation count |
 
 The spec is checked strictly: an unknown key, a key the chosen mode does not use, a number in quotes or a
@@ -79,7 +79,8 @@ active rules on it: a new one under the same name may be other people.
 runs as it is, and is open again after the next `activate`: with `include_seen` they are queued at once, without
 it their next event counts. People who were written to, or may have been (`sent`, `sending`, `failed`), stay
 closed for good — the preview counts them as `already_handled`. After `stop` and `start` an active rule goes on
-with new people; to reach the cancelled ones, `pause` it, preview and activate again.
+with new people; whoever viewed while everything was stopped is skipped (`stopped`). To reach them and the
+cancelled ones, `pause` it, preview and activate again.
 
 `next` binds to the first story posted **after activation** (a story posted while the rule was in shadow
 is never the target). Any update, pause or return to shadow cancels the rule's queued messages, and every
@@ -113,15 +114,16 @@ and `status` name the setting.
 6. One message per person per rule, ever; no automatic message to a person more often than
    `cooldown_days` (default 7) across all rules; nothing if the owner wrote to them in the last 24 h. The
    last two do not apply to a rule that names the person (`audience.users`): the owner chose them himself. A
-   message whose outcome is unknown counts as sent for the cooldown and all limits.
+   message whose outcome is unknown counts as sent for the cooldown and all limits: every error after the message
+   was handed to Telegram, except a clear refusal.
 7. Caps per account: 40/day for `contacts` and `dialog`, 10/day for `all`, 15/hour overall.
-8. Quiet hours (default 22:00–09:00): sending waits until the morning.
+8. Quiet hours (default 22:00–09:00): sending waits until the morning. Checked again right before the message.
 9. Telegram anti-spam: `PEER_FLOOD` stops everything and alerts the owner; a flood wait over 5 minutes
-   pauses sending for that long; three failures in a row pause the rule.
+   pauses sending for that long; three failures in a row pause the rule and the owner is told.
 10. If Telegram refuses a message because the recipient has blocked the owner, the rule pauses and the owner is
     told; that person stays closed for it. Nobody can see that a viewer hid the owner's stories.
 11. Right before each message the service fetches the recipient's current profile (contact status, Stars
-    price) and claims the message in one database transaction that re-checks the kill switch, the rule's
+    price) — no profile, no message (`profile_unverified`) — and claims the message in one database transaction that re-checks the kill switch, the rule's
     status and its digest. `stories.py stop` therefore stops everything except, at most, the one message
     already handed to Telegram.
 12. A send whose outcome is unknown (timeout, dropped connection, crash) is recorded as failed and **never
